@@ -2,8 +2,12 @@
 //! stays a thin layer: every command delegates to the store, trigger
 //! engine, or device manager.
 
+use crate::store::{ConfigFile, MAX_ANIMATIONS, MAX_CONFIG_BYTES, MAX_SCHEDULES, MAX_TRIGGERS};
+use std::io::{Read, Write};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use tauri::State;
+use tauri_plugin_dialog::DialogExt;
 
 use crate::animation::AnimSpec;
 use crate::device::{DeviceMsg, DeviceStatus, PortCandidate};
@@ -54,20 +58,26 @@ fn validate_trigger_input(state: &AppState, trigger: &Trigger) -> Result<(), Str
         validate_text(clear, "clear event type", MAX_EVENT_LEN)?;
     }
     validate_duration(trigger.duration_ms, "trigger duration")?;
-    validate_text(&trigger.policy.profile, "profile", MAX_NAME_LEN)?;
-    if let Some(path) = trigger.policy.payload_path.as_deref() {
-        validate_text(path, "payload path", 200)?;
-        if trigger.policy.payload_equals.is_none() {
-            return Err("payload conditions need an expected value".into());
-        }
-    }
-    validate_duration(trigger.policy.cooldown_ms, "trigger cooldown")?;
-    if !(-10_000..=10_000).contains(&trigger.priority) {
-        return Err("trigger priority is outside the supported range".into());
-    }
+    validate_policy(&trigger.policy, trigger.priority)?;
     if state.store.animation(trigger.animation_id).is_none() {
         return Err("trigger references an unknown animation".into());
     }
+    Ok(())
+}
+
+fn validate_policy(policy: &TriggerPolicy, priority: i32) -> Result<(), String> {
+    validate_text(&policy.profile, "profile", MAX_NAME_LEN)?;
+    if let Some(path) = policy.payload_path.as_deref() {
+        validate_text(path, "payload path", 200)?;
+        if policy.payload_equals.is_none() {
+            return Err("payload conditions need an expected value".into());
+        }
+    }
+    validate_duration(policy.cooldown_ms, "trigger cooldown")?;
+    if !(-10_000..=10_000).contains(&priority) {
+        return Err("trigger priority is outside the supported range".into());
+    }
+
     Ok(())
 }
 
@@ -104,10 +114,11 @@ pub fn set_active_profile(state: State<AppState>, profile: String) -> Result<(),
 }
 
 fn valid_clock(value: &str) -> bool {
-    value.len() == 5
-        && value.as_bytes().get(2) == Some(&b':')
-        && value[0..2].parse::<u8>().is_ok_and(|h| h < 24)
-        && value[3..5].parse::<u8>().is_ok_and(|m| m < 60)
+    matches!(
+        value.as_bytes(),
+        [b'0'..=b'1', b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9']
+            | [b'2', b'0'..=b'3', b':', b'0'..=b'5', b'0'..=b'9']
+    )
 }
 
 #[derive(serde::Serialize)]
@@ -154,11 +165,7 @@ pub fn set_quiet_hours(
 
 fn validate_schedule_input(state: &AppState, schedule: &Schedule) -> Result<(), String> {
     validate_text(&schedule.name, "schedule name", MAX_NAME_LEN)?;
-    let valid_time = schedule.time.len() == 5
-        && schedule.time.as_bytes()[2] == b':'
-        && schedule.time[0..2].parse::<u8>().is_ok_and(|h| h < 24)
-        && schedule.time[3..5].parse::<u8>().is_ok_and(|m| m < 60);
-    if !valid_time {
+    if !valid_clock(&schedule.time) {
         return Err("schedule time must be HH:MM in 24-hour time".into());
     }
     match schedule.action.as_str() {
@@ -468,7 +475,9 @@ pub fn update_animation(
 
 #[tauri::command]
 pub fn delete_animation(state: State<AppState>, id: i64) -> Result<(), String> {
-    state.store.delete_animation(id).map_err(|e| e.to_string())
+    state.store.delete_animation(id)?;
+    state.triggers.sync_with_store();
+    Ok(())
 }
 
 #[tauri::command]
@@ -532,6 +541,14 @@ pub fn list_triggers(state: State<AppState>) -> Vec<Trigger> {
 #[tauri::command]
 pub fn save_trigger(state: State<AppState>, trigger: Trigger) -> Result<i64, String> {
     validate_trigger_input(&state, &trigger)?;
+    if state
+        .store
+        .list_triggers()
+        .iter()
+        .any(|other| other.id != trigger.id && other.name == trigger.name)
+    {
+        return Err("Choose a unique rule name for configuration export".into());
+    }
     let id = state
         .store
         .save_trigger(&trigger)
@@ -589,6 +606,14 @@ pub fn list_schedules(state: State<AppState>) -> Vec<Schedule> {
 #[tauri::command]
 pub fn save_schedule(state: State<AppState>, schedule: Schedule) -> Result<i64, String> {
     validate_schedule_input(&state, &schedule)?;
+    if state
+        .store
+        .list_schedules()
+        .iter()
+        .any(|other| other.id != schedule.id && other.name == schedule.name)
+    {
+        return Err("Choose a unique schedule name for configuration export".into());
+    }
     state
         .store
         .save_schedule(&schedule)
@@ -604,118 +629,55 @@ pub fn delete_schedule(state: State<AppState>, id: i64) -> Result<(), String> {
 // Animations are referenced by *name* in the file, so a config moves between
 // machines whose row ids differ. Import upserts by name — nothing is deleted.
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigFile {
-    version: u32,
-    animations: Vec<ConfigAnimation>,
-    triggers: Vec<ConfigTrigger>,
-    #[serde(default)]
-    schedules: Vec<ConfigSchedule>,
-    idle_animation: Option<String>,
-    #[serde(default)]
-    idle_mode: Option<String>,
+fn json_path(path: &Path) -> Result<(), String> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+    {
+        return Err("Choose a .json file".into());
+    }
+    Ok(())
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigAnimation {
-    name: String,
-    spec: AnimSpec,
-    builtin: bool,
-    duration_ms: Option<i64>,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigTrigger {
-    name: String,
-    source: String,
-    event_type: String,
-    clear_event_type: Option<String>,
-    animation: String,
-    priority: i32,
-    duration_ms: Option<i64>,
-    enabled: bool,
-    #[serde(default)]
-    policy: TriggerPolicy,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigSchedule {
-    name: String,
-    time: String,
-    action: String,
-    event_type: Option<String>,
-    animation: Option<String>,
-    enabled: bool,
+fn save_json(app: &tauri::AppHandle, name: &str, json: &str) -> Result<bool, String> {
+    let Some(file) = app
+        .dialog()
+        .file()
+        .add_filter("JSON", &["json"])
+        .set_file_name(name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    json_path(&path)?;
+    let dir = path.parent().ok_or("missing export directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+    tmp.persist(&path).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 #[tauri::command]
-pub fn export_config(state: State<AppState>, path: String) -> Result<(), String> {
-    let animations = state.store.list_animations();
-    let name_of = |id: i64| {
-        animations
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.name.clone())
-    };
-    let file = ConfigFile {
-        version: 1,
-        animations: animations
-            .iter()
-            .map(|a| ConfigAnimation {
-                name: a.name.clone(),
-                spec: a.spec.clone(),
-                builtin: a.builtin,
-                duration_ms: a.duration_ms,
-            })
-            .collect(),
-        triggers: state
-            .store
-            .list_triggers()
-            .into_iter()
-            .filter_map(|t| {
-                Some(ConfigTrigger {
-                    animation: name_of(t.animation_id)?,
-                    name: t.name,
-                    source: t.source,
-                    event_type: t.event_type,
-                    clear_event_type: t.clear_event_type,
-                    priority: t.priority,
-                    duration_ms: t.duration_ms,
-                    enabled: t.enabled,
-                    policy: t.policy.clone(),
-                })
-            })
-            .collect(),
-        schedules: state
-            .store
-            .list_schedules()
-            .into_iter()
-            .map(|s| ConfigSchedule {
-                animation: s.animation_id.and_then(name_of),
-                name: s.name,
-                time: s.time,
-                action: s.action,
-                event_type: s.event_type,
-                enabled: s.enabled,
-            })
-            .collect(),
-        idle_animation: state
-            .store
-            .setting("idle_animation_id")
-            .and_then(|v| v.parse().ok())
-            .and_then(name_of),
-        idle_mode: state.store.setting("idle_mode"),
-    };
-    let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())
+pub async fn export_config(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let json = config_json(&state.store)?;
+    save_json(&app, "luminode-config.json", &json)
+}
+
+fn config_json(store: &crate::store::Store) -> Result<String, String> {
+    let file = store.config_file().map_err(|e| e.to_string())?;
+    validate_config(&file, &[])?;
+    file.json().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-pub fn export_diagnostics(state: State<AppState>, path: String) -> Result<(), String> {
+pub async fn export_diagnostics(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
     let status = state
         .device_status
         .lock()
@@ -743,29 +705,99 @@ pub fn export_diagnostics(state: State<AppState>, path: String) -> Result<(), St
         })).collect::<Vec<_>>()
     });
     let json = serde_json::to_string_pretty(&diagnostics).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| e.to_string())
+    save_json(&app, "luminode-diagnostics.json", &json)
 }
 
 #[tauri::command]
-pub fn import_config(state: State<AppState>, path: String) -> Result<String, String> {
-    const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
-    if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > MAX_CONFIG_BYTES {
+pub async fn import_config(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
+    let Some(path) = app
+        .dialog()
+        .file()
+        .add_filter("Luminode config", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    let file = read_config(&path)?;
+    validate_config(&file, &state.store.list_animations())?;
+    let (animations, triggers, schedules) = state
+        .store
+        .import_bundle(&file.bundle)
+        .map_err(|e| e.to_string())?;
+    state.triggers.sync_with_store();
+    Ok(Some(format!(
+        "Imported {animations} animations, {triggers} triggers, {schedules} schedules"
+    )))
+}
+
+fn read_config(path: &Path) -> Result<ConfigFile, String> {
+    json_path(path)?;
+    if !path.is_file() {
+        return Err("Select a regular JSON file".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    if raw.len() > MAX_CONFIG_BYTES as usize {
         return Err("config file is larger than 2 MiB".into());
     }
-    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let file: ConfigFile =
-        serde_json::from_str(&raw).map_err(|e| format!("not a Luminode config: {e}"))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("not a Luminode config: {e}"))
+}
+
+fn validate_config(file: &ConfigFile, existing: &[Animation]) -> Result<(), String> {
     if file.version != 1 {
         return Err(format!("unsupported config version: {}", file.version));
     }
-    if file.animations.len() > 500 || file.triggers.len() > 1_000 || file.schedules.len() > 500 {
+    let file = &file.bundle;
+    if file.animations.len() > MAX_ANIMATIONS
+        || file.triggers.len() > MAX_TRIGGERS
+        || file.schedules.len() > MAX_SCHEDULES
+    {
         return Err("config contains too many items".into());
+    }
+    for (label, names) in [
+        (
+            "animation",
+            file.animations.iter().map(|a| &a.name).collect::<Vec<_>>(),
+        ),
+        ("trigger", file.triggers.iter().map(|t| &t.name).collect()),
+        ("schedule", file.schedules.iter().map(|s| &s.name).collect()),
+    ] {
+        let mut seen = std::collections::HashSet::new();
+        for name in names {
+            if !seen.insert(name) {
+                return Err(format!("duplicate {label} name: {name}"));
+            }
+        }
     }
     for a in &file.animations {
         validate_animation_input(&a.name, &a.spec, a.duration_ms)?;
     }
-    let animation_names: std::collections::HashSet<&str> =
-        file.animations.iter().map(|a| a.name.as_str()).collect();
+    let animation_names: std::collections::HashSet<&str> = file
+        .animations
+        .iter()
+        .map(|a| a.name.as_str())
+        .chain(existing.iter().map(|a| a.name.as_str()))
+        .collect();
+    if file
+        .idle_animation
+        .as_deref()
+        .is_some_and(|name| !animation_names.contains(name))
+    {
+        return Err("unknown idle animation".into());
+    }
+    if !matches!(
+        file.idle_mode.as_deref(),
+        None | Some("animation" | "claude_usage")
+    ) {
+        return Err("unknown idle mode".into());
+    }
     for t in &file.triggers {
         validate_text(&t.name, "trigger name", MAX_NAME_LEN)?;
         validate_text(&t.source, "event source", MAX_EVENT_LEN)?;
@@ -774,13 +806,8 @@ pub fn import_config(state: State<AppState>, path: String) -> Result<String, Str
             validate_text(clear, "clear event type", MAX_EVENT_LEN)?;
         }
         validate_duration(t.duration_ms, "trigger duration")?;
-        if !animation_names.contains(t.animation.as_str())
-            && state
-                .store
-                .list_animations()
-                .iter()
-                .all(|a| a.name != t.animation)
-        {
+        validate_policy(&t.policy, t.priority)?;
+        if !animation_names.contains(t.animation.as_str()) {
             return Err(format!(
                 "trigger '{}' references an unknown animation",
                 t.name
@@ -789,11 +816,7 @@ pub fn import_config(state: State<AppState>, path: String) -> Result<String, Str
     }
     for s in &file.schedules {
         validate_text(&s.name, "schedule name", MAX_NAME_LEN)?;
-        let valid_time = s.time.len() == 5
-            && s.time.as_bytes()[2] == b':'
-            && s.time[0..2].parse::<u8>().is_ok_and(|h| h < 24)
-            && s.time[3..5].parse::<u8>().is_ok_and(|m| m < 60);
-        if !valid_time {
+        if !valid_clock(&s.time) {
             return Err(format!("schedule '{}' has an invalid time", s.name));
         }
         match s.action.as_str() {
@@ -802,61 +825,16 @@ pub fn import_config(state: State<AppState>, path: String) -> Result<String, Str
                 "schedule event type",
                 MAX_EVENT_LEN,
             )?,
-            "idle" if s.animation.is_some() => {}
-            "idle" => return Err(format!("schedule '{}' needs an animation", s.name)),
+            "idle"
+                if s.animation
+                    .as_deref()
+                    .is_some_and(|name| animation_names.contains(name)) => {}
+            "idle" => return Err(format!("schedule '{}' needs a known animation", s.name)),
             _ => return Err(format!("schedule '{}' has an invalid action", s.name)),
         }
     }
 
-    let bundle = crate::store::ImportBundle {
-        animations: file
-            .animations
-            .iter()
-            .map(|a| crate::store::ImportAnimation {
-                name: a.name.clone(),
-                spec: a.spec.clone(),
-                duration_ms: a.duration_ms,
-            })
-            .collect(),
-        triggers: file
-            .triggers
-            .iter()
-            .map(|t| crate::store::ImportTrigger {
-                name: t.name.clone(),
-                source: t.source.clone(),
-                event_type: t.event_type.clone(),
-                clear_event_type: t.clear_event_type.clone(),
-                animation: t.animation.clone(),
-                priority: t.priority,
-                duration_ms: t.duration_ms,
-                enabled: t.enabled,
-                policy: t.policy.clone(),
-            })
-            .collect(),
-        schedules: file
-            .schedules
-            .iter()
-            .map(|s| crate::store::ImportSchedule {
-                name: s.name.clone(),
-                time: s.time.clone(),
-                action: s.action.clone(),
-                event_type: s.event_type.clone(),
-                animation: s.animation.clone(),
-                enabled: s.enabled,
-            })
-            .collect(),
-        idle_animation: file.idle_animation.clone(),
-        idle_mode: file.idle_mode.clone(),
-    };
-    let (animation_count, trigger_count, schedule_count) = state
-        .store
-        .import_bundle(&bundle)
-        .map_err(|e| e.to_string())?;
-    state.triggers.sync_with_store();
-    Ok(format!(
-        "Imported {} animations, {} triggers, {} schedules",
-        animation_count, trigger_count, schedule_count
-    ))
+    Ok(())
 }
 
 #[tauri::command]
@@ -962,4 +940,161 @@ pub fn simulate_event(
     }
     let _ = state.bus.send(Event::new(&source, &event_type, payload));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::ImportTrigger;
+    use serde_json::json;
+
+    #[test]
+    fn clocks_require_two_ascii_digits_per_component() {
+        for time in ["00:00", "23:59"] {
+            assert!(valid_clock(time));
+        }
+        for time in ["24:00", "01:60", "1:30", "+1:30", "00:+1", "あ:1"] {
+            assert!(!valid_clock(time));
+        }
+    }
+
+    #[test]
+    fn portable_configs_check_policy_references_and_legacy_defaults() {
+        let raw = json!({"version":1, "animations":[{"name":"Test","builtin":false,"spec":AnimSpec::default()}],
+            "triggers":[{"name":"run","source":"cli","eventType":"run","animation":"Test","priority":1,"enabled":true}]});
+        let validate = |raw| validate_config(&serde_json::from_value(raw).unwrap(), &[]);
+        assert!(validate(raw.clone()).is_ok());
+        for (path, value) in [
+            ("idleMode", json!("bad")),
+            ("idleAnimation", json!("missing")),
+            (
+                "schedules",
+                json!([{"name":"at","time":"00:01","action":"idle","animation":"missing","enabled":true}]),
+            ),
+            (
+                "animations",
+                json!([raw["animations"][0], raw["animations"][0]]),
+            ),
+        ] {
+            let mut input = raw.clone();
+            input[path] = value;
+            assert!(validate(input).is_err(), "{path}");
+        }
+        for (key, value) in [
+            ("priority", json!(10001)),
+            ("policy", json!({"payloadPath":"a"})),
+            ("policy", json!({"cooldownMs":-1})),
+        ] {
+            let mut input = raw.clone();
+            input["triggers"][0][key] = value;
+            assert!(validate(input).is_err());
+        }
+    }
+
+    #[test]
+    fn selected_config_is_bounded_and_requires_json_extension() {
+        assert!(json_path(Path::new("export.txt")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("input.JSON");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        assert!(matches!(read_config(&path), Err(e) if e.contains("2 MiB")));
+    }
+
+    #[test]
+    fn merged_limits_preserve_export_reorder_and_the_previous_undo() {
+        let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let original = config_json(&store).unwrap();
+        let mut file: ConfigFile = serde_json::from_str(&original).unwrap();
+        let seed_count = file.bundle.triggers.len();
+        file.bundle.triggers = (seed_count..MAX_TRIGGERS)
+            .map(|i| ImportTrigger {
+                name: format!("Rule {i}"),
+                source: "cli".into(),
+                event_type: "build".into(),
+                clear_event_type: None,
+                animation: "Off".into(),
+                priority: 1,
+                duration_ms: None,
+                enabled: true,
+                policy: TriggerPolicy::default(),
+            })
+            .collect();
+        store.import_bundle(&file.bundle).unwrap();
+        let at_limit = config_json(&store).unwrap();
+
+        // The file fits on its own. One new name would push the merged
+        // collection over capacity, after an earlier row was updated.
+        file.bundle.triggers.truncate(2);
+        file.bundle.triggers[0].enabled = false;
+        file.bundle.triggers[1].name = "Extra".into();
+        validate_config(&file, &store.list_animations()).unwrap();
+        assert!(store.import_bundle(&file.bundle).is_err());
+        assert_eq!(config_json(&store).unwrap(), at_limit);
+        let rules = store.list_triggers();
+        let mut extra = rules[0].clone();
+        extra.id = 0;
+        extra.name = "Extra".into();
+        assert!(store.save_trigger(&extra).is_err());
+        let ids: Vec<_> = rules.iter().map(|r| r.id).collect();
+        store.reorder_triggers(&ids).unwrap();
+        store.undo_import().unwrap();
+        assert_eq!(config_json(&store).unwrap(), original);
+    }
+
+    #[test]
+    fn merged_config_must_fit_the_import_byte_limit() {
+        let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let original = config_json(&store).unwrap();
+        let mut file: ConfigFile = serde_json::from_str(&original).unwrap();
+        file.bundle.triggers.truncate(1);
+        let policy = &mut file.bundle.triggers[0].policy;
+        policy.payload_path = Some("build".into());
+        policy.payload_equals = Some(json!("x".repeat(1_050_000)));
+        store.import_bundle(&file.bundle).unwrap();
+        let before = config_json(&store).unwrap();
+
+        file.bundle.triggers[0].name = "Second large rule".into();
+        assert!(serde_json::to_vec(&file).unwrap().len() < MAX_CONFIG_BYTES as usize);
+        validate_config(&file, &store.list_animations()).unwrap();
+        assert!(store.import_bundle(&file.bundle).is_err());
+        assert_eq!(config_json(&store).unwrap(), before);
+        let mut extra = store.list_triggers().remove(0);
+        extra.id = 0;
+        extra.name = "Another large rule".into();
+        extra.policy = file.bundle.triggers.remove(0).policy;
+        assert!(store.save_trigger(&extra).is_err());
+        assert_eq!(config_json(&store).unwrap(), before);
+        store.undo_import().unwrap();
+        assert_eq!(config_json(&store).unwrap(), original);
+    }
+
+    #[test]
+    fn compact_export_can_round_trip_when_indentation_would_exceed_the_limit() {
+        let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let mut file = store.config_file().unwrap();
+        let policy = &mut file.bundle.triggers[0].policy;
+        policy.payload_path = Some("nested".into());
+        policy.payload_equals = Some(json!(vec![0; 200_000]));
+        assert!(serde_json::to_vec_pretty(&file).unwrap().len() > MAX_CONFIG_BYTES as usize);
+        store.import_bundle(&file.bundle).unwrap();
+        let export = config_json(&store).unwrap();
+        assert!(export.len() <= MAX_CONFIG_BYTES as usize);
+        let decoded: ConfigFile = serde_json::from_str(&export).unwrap();
+        assert_eq!(
+            decoded.bundle.triggers[0].policy.payload_equals,
+            file.bundle.triggers[0].policy.payload_equals
+        );
+    }
+
+    #[test]
+    fn seeded_config_round_trips_without_losing_metadata() {
+        let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let original = config_json(&store).unwrap();
+        let decoded: ConfigFile = serde_json::from_str(&original).unwrap();
+        store.import_bundle(&decoded.bundle).unwrap();
+        assert_eq!(original, config_json(&store).unwrap());
+    }
 }

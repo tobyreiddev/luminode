@@ -10,13 +10,17 @@
 //! lives in the platform app-data dir (macOS:
 //! `~/Library/Application Support/com.luminode.app/luminode.db`).
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::animation::AnimSpec;
 use crate::events::Event;
+
+pub const MAX_ANIMATIONS: usize = 500;
+pub const MAX_TRIGGERS: usize = 1_000;
+pub const MAX_SCHEDULES: usize = 500;
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
@@ -115,11 +119,17 @@ pub struct Schedule {
     pub enabled: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportAnimation {
     pub name: String,
+    #[serde(default)]
+    pub builtin: bool,
     pub spec: AnimSpec,
     pub duration_ms: Option<i64>,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportTrigger {
     pub name: String,
     pub source: String,
@@ -129,8 +139,11 @@ pub struct ImportTrigger {
     pub priority: i32,
     pub duration_ms: Option<i64>,
     pub enabled: bool,
+    #[serde(default)]
     pub policy: TriggerPolicy,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportSchedule {
     pub name: String,
     pub time: String,
@@ -139,15 +152,126 @@ pub struct ImportSchedule {
     pub animation: Option<String>,
     pub enabled: bool,
 }
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ImportBundle {
     pub animations: Vec<ImportAnimation>,
     pub triggers: Vec<ImportTrigger>,
+    #[serde(default)]
     pub schedules: Vec<ImportSchedule>,
     pub idle_animation: Option<String>,
     pub idle_mode: Option<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigFile {
+    pub version: u32,
+    #[serde(flatten)]
+    pub bundle: ImportBundle,
+}
+
+pub const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+impl ConfigFile {
+    // Use the same snapshot for export and for checking pending writes.
+    fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        let setting = |key: &str| -> rusqlite::Result<Option<String>> {
+            conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+        };
+        let animations = Store::read_animations(conn)?;
+        let name_of = |id: i64| {
+            animations
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.name.clone())
+        };
+        let file = ConfigFile {
+            version: 1,
+            bundle: ImportBundle {
+                animations: animations
+                    .iter()
+                    .map(|a| ImportAnimation {
+                        name: a.name.clone(),
+                        spec: a.spec.clone(),
+                        builtin: a.builtin,
+                        duration_ms: a.duration_ms,
+                    })
+                    .collect(),
+                triggers: Store::read_triggers(conn)?
+                    .into_iter()
+                    .map(|t| {
+                        Ok(ImportTrigger {
+                            animation: name_of(t.animation_id)
+                                .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                            name: t.name,
+                            source: t.source,
+                            event_type: t.event_type,
+                            clear_event_type: t.clear_event_type,
+                            priority: t.priority,
+                            duration_ms: t.duration_ms,
+                            enabled: t.enabled,
+                            policy: t.policy,
+                        })
+                    })
+                    .collect::<rusqlite::Result<_>>()?,
+                schedules: Store::read_schedules(conn)?
+                    .into_iter()
+                    .map(|s| ImportSchedule {
+                        animation: s.animation_id.and_then(name_of),
+                        name: s.name,
+                        time: s.time,
+                        action: s.action,
+                        event_type: s.event_type,
+                        enabled: s.enabled,
+                    })
+                    .collect(),
+                idle_animation: setting("idle_animation_id")?
+                    .and_then(|v| v.parse().ok())
+                    .and_then(name_of),
+                idle_mode: setting("idle_mode")?,
+            },
+        };
+        Ok(file)
+    }
+
+    pub fn json(&self) -> rusqlite::Result<String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if json.len() <= MAX_CONFIG_BYTES as usize {
+            return Ok(json);
+        }
+        self.compact_json()
+    }
+
+    fn compact_json(&self) -> rusqlite::Result<String> {
+        let json = serde_json::to_string(self)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if json.len() > MAX_CONFIG_BYTES as usize {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                Some("Configuration exceeds the 2 MiB import limit".into()),
+            ));
+        }
+        Ok(json)
+    }
+}
+
+// Item counts alone cannot bound payload conditions or repeated animation
+// names. Check the resulting portable file before losing the previous state.
+fn commit_config(tx: rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    ConfigFile::load(&tx)?.compact_json()?;
+    tx.commit()
+}
+
 impl Store {
+    pub fn config_file(&self) -> rusqlite::Result<ConfigFile> {
+        ConfigFile::load(&self.0.lock().unwrap())
+    }
+
     pub fn import_bundle(&self, bundle: &ImportBundle) -> rusqlite::Result<(usize, usize, usize)> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
@@ -159,7 +283,7 @@ impl Store {
              CREATE TABLE import_undo_animations AS SELECT * FROM animations;
              CREATE TABLE import_undo_triggers AS SELECT * FROM triggers;
              CREATE TABLE import_undo_schedules AS SELECT * FROM schedules;
-             CREATE TABLE import_undo_settings AS SELECT * FROM settings;",
+             CREATE TABLE import_undo_settings AS SELECT * FROM settings WHERE key IN ('idle_mode','idle_animation_id');",
         )?;
         for a in &bundle.animations {
             tx.execute(
@@ -177,16 +301,14 @@ impl Store {
         };
         let mut trigger_count = 0;
         for t in &bundle.triggers {
-            let Ok(animation_id) = animation_id(&t.animation) else {
-                continue;
-            };
+            let animation_id = animation_id(&t.animation)?;
             let existing: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM triggers WHERE name=?1 LIMIT 1",
                     params![t.name],
                     |row| row.get(0),
                 )
-                .ok();
+                .optional()?;
             let policy = serde_json::to_string(&t.policy).unwrap_or_else(|_| "{}".into());
             if let Some(id) = existing {
                 tx.execute("UPDATE triggers SET source=?2,event_type=?3,clear_event_type=?4,animation_id=?5,priority=?6,duration_ms=?7,enabled=?8,policy=?9 WHERE id=?1",
@@ -198,17 +320,14 @@ impl Store {
             trigger_count += 1;
         }
         for s in &bundle.schedules {
-            let animation_id = s
-                .animation
-                .as_deref()
-                .and_then(|name| animation_id(name).ok());
+            let animation_id = s.animation.as_deref().map(animation_id).transpose()?;
             let existing: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM schedules WHERE name=?1 LIMIT 1",
                     params![s.name],
                     |row| row.get(0),
                 )
-                .ok();
+                .optional()?;
             if let Some(id) = existing {
                 tx.execute("UPDATE schedules SET time=?2,action=?3,event_type=?4,animation_id=?5,enabled=?6 WHERE id=?1",
                     params![id,s.time,s.action,s.event_type,animation_id,s.enabled as i64])?;
@@ -218,9 +337,8 @@ impl Store {
             }
         }
         if let Some(name) = &bundle.idle_animation {
-            if let Ok(id) = animation_id(name) {
-                tx.execute("INSERT INTO settings(key,value) VALUES ('idle_animation_id',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![id.to_string()])?;
-            }
+            let id = animation_id(name)?;
+            tx.execute("INSERT INTO settings(key,value) VALUES ('idle_animation_id',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![id.to_string()])?;
         }
         if let Some(mode) = bundle
             .idle_mode
@@ -229,7 +347,7 @@ impl Store {
         {
             tx.execute("INSERT INTO settings(key,value) VALUES ('idle_mode',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![mode])?;
         }
-        tx.commit()?;
+        commit_config(tx)?;
         Ok((
             bundle.animations.len(),
             trigger_count,
@@ -256,11 +374,11 @@ impl Store {
             "DELETE FROM triggers;
              DELETE FROM schedules;
              DELETE FROM animations;
-             DELETE FROM settings;
+             DELETE FROM settings WHERE key IN ('idle_mode','idle_animation_id');
              INSERT INTO animations SELECT * FROM import_undo_animations;
              INSERT INTO triggers SELECT * FROM import_undo_triggers;
              INSERT INTO schedules SELECT * FROM import_undo_schedules;
-             INSERT INTO settings SELECT * FROM import_undo_settings;
+             INSERT INTO settings SELECT * FROM import_undo_settings WHERE key IN ('idle_mode','idle_animation_id');
              DROP TABLE import_undo_animations;
              DROP TABLE import_undo_triggers;
              DROP TABLE import_undo_schedules;
@@ -346,6 +464,22 @@ impl Store {
             END;
             ",
         )?;
+        // Enforce the portable limits on actual inserts, including those inside
+        // an import transaction. Replacing an existing name at capacity is OK.
+        // Temporary triggers follow this build's limits without a schema migration.
+        for (table, limit) in [
+            ("animations", MAX_ANIMATIONS),
+            ("triggers", MAX_TRIGGERS),
+            ("schedules", MAX_SCHEDULES),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER limit_{table} AFTER INSERT ON {table}
+                 WHEN (SELECT COUNT(*) FROM {table}) > {limit}
+                 BEGIN
+                    SELECT RAISE(ABORT, 'Configuration supports at most {limit} {table}');
+                 END;"
+            ))?;
+        }
         let store = Self(Arc::new(Mutex::new(conn)));
         store.seed_if_new();
         store.seed_claude();
@@ -805,14 +939,15 @@ impl Store {
     // -- animations -----------------------------------------------------------
 
     pub fn list_animations(&self) -> Vec<Animation> {
-        let conn = self.0.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare(
+        Self::read_animations(&self.0.lock().unwrap()).unwrap_or_default()
+    }
+
+    fn read_animations(conn: &Connection) -> rusqlite::Result<Vec<Animation>> {
+        let mut stmt = conn.prepare(
             "SELECT id, name, spec, builtin, duration_ms FROM animations
              ORDER BY builtin DESC, name",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             let spec_json: String = row.get(2)?;
             Ok(Animation {
                 id: row.get(0)?,
@@ -821,9 +956,8 @@ impl Store {
                 builtin: row.get::<_, i64>(3)? != 0,
                 duration_ms: row.get(4)?,
             })
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        })?;
+        rows.collect()
     }
 
     pub fn animation(&self, id: i64) -> Option<Animation> {
@@ -852,11 +986,10 @@ impl Store {
         builtin: bool,
         duration_ms: Option<i64>,
     ) -> rusqlite::Result<i64> {
-        let conn = self.0.lock().unwrap();
-        conn.execute(
-            "INSERT INTO animations(name, spec, builtin, duration_ms) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(name) DO UPDATE SET
-               spec = excluded.spec, duration_ms = excluded.duration_ms",
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO animations(name, spec, builtin, duration_ms) VALUES (?1, ?2, ?3, ?4)",
             params![
                 name,
                 serde_json::to_string(spec).unwrap(),
@@ -864,11 +997,9 @@ impl Store {
                 duration_ms
             ],
         )?;
-        conn.query_row(
-            "SELECT id FROM animations WHERE name = ?1",
-            params![name],
-            |row| row.get(0),
-        )
+        let id = tx.last_insert_rowid();
+        commit_config(tx)?;
+        Ok(id)
     }
 
     /// Rename and/or change an existing animation. Builtins are editable on
@@ -880,37 +1011,60 @@ impl Store {
         spec: &AnimSpec,
         duration_ms: Option<i64>,
     ) -> rusqlite::Result<()> {
-        let conn = self.0.lock().unwrap();
-        conn.execute(
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE animations SET name = ?2, spec = ?3, duration_ms = ?4 WHERE id = ?1",
             params![id, name, serde_json::to_string(spec).unwrap(), duration_ms],
         )?;
-        Ok(())
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        commit_config(tx)
     }
 
-    pub fn delete_animation(&self, id: i64) -> rusqlite::Result<()> {
+    pub fn delete_animation(&self, id: i64) -> Result<(), String> {
         let mut conn = self.0.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM triggers WHERE animation_id = ?1", params![id])?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let scheduled: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schedules WHERE animation_id = ?1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if scheduled {
+            return Err("Change schedules that use this animation before deleting it.".into());
+        }
+        // Check the protected row first. Foreign keys remove its rules only
+        // when deletion succeeds, even when called outside the editor.
+        let deleted = tx
+            .execute("DELETE FROM animations WHERE id = ?1 AND builtin = 0", [id])
+            .map_err(|e| e.to_string())?;
+        if deleted == 0 {
+            return Err("Cannot delete a built-in or missing animation.".into());
+        }
         tx.execute(
-            "DELETE FROM animations WHERE id = ?1 AND builtin = 0",
-            params![id],
-        )?;
-        tx.commit()
+            "DELETE FROM settings WHERE key = 'idle_animation_id' AND value = ?1",
+            [id.to_string()],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     // -- triggers ---------------------------------------------------------------
 
     pub fn list_triggers(&self) -> Vec<Trigger> {
-        let conn = self.0.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare(
+        Self::read_triggers(&self.0.lock().unwrap()).unwrap_or_default()
+    }
+
+    fn read_triggers(conn: &Connection) -> rusqlite::Result<Vec<Trigger>> {
+        let mut stmt = conn.prepare(
             "SELECT id, name, source, event_type, clear_event_type, animation_id,
                     priority, duration_ms, enabled, policy
              FROM triggers ORDER BY priority DESC, name",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             Ok(Trigger {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -927,16 +1081,16 @@ impl Store {
                     .and_then(|v| serde_json::from_str(&v).ok())
                     .unwrap_or_default(),
             })
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        })?;
+        rows.collect()
     }
 
     /// Insert (id == 0) or update (id != 0); returns the trigger id.
     pub fn save_trigger(&self, trigger: &Trigger) -> rusqlite::Result<i64> {
-        let conn = self.0.lock().unwrap();
-        if trigger.id == 0 {
-            conn.execute(
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = if trigger.id == 0 {
+            tx.execute(
                 "INSERT INTO triggers(name, source, event_type, clear_event_type,
                                       animation_id, priority, duration_ms, enabled, policy)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -952,9 +1106,9 @@ impl Store {
                     serde_json::to_string(&trigger.policy).unwrap_or_else(|_| "{}".into())
                 ],
             )?;
-            Ok(conn.last_insert_rowid())
+            tx.last_insert_rowid()
         } else {
-            conn.execute(
+            let changed = tx.execute(
                 "UPDATE triggers SET name = ?2, source = ?3, event_type = ?4,
                                      clear_event_type = ?5, animation_id = ?6,
                                      priority = ?7, duration_ms = ?8, enabled = ?9, policy = ?10
@@ -972,23 +1126,39 @@ impl Store {
                     serde_json::to_string(&trigger.policy).unwrap_or_else(|_| "{}".into())
                 ],
             )?;
-            Ok(trigger.id)
-        }
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            trigger.id
+        };
+        commit_config(tx)?;
+        Ok(id)
     }
 
     /// Reassign priorities from an explicit ordering, first = highest.
-    /// Spaced by 10 so events arriving mid-drag never see two triggers tied.
+    /// Reject incomplete or stale orders before changing any priorities.
     pub fn reorder_triggers(&self, ids: &[i64]) -> rusqlite::Result<()> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
+        let count =
+            tx.query_row("SELECT COUNT(*) FROM triggers", [], |r| r.get::<_, u32>(0))? as usize;
+        if count != ids.len()
+            || count > MAX_TRIGGERS
+            || ids.iter().collect::<std::collections::HashSet<_>>().len() != count
+        {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let n = ids.len() as i32;
         for (i, id) in ids.iter().enumerate() {
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE triggers SET priority = ?2 WHERE id = ?1",
                 params![id, (n - i as i32) * 10],
             )?;
+            if changed != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
         }
-        tx.commit()
+        commit_config(tx)
     }
 
     pub fn delete_trigger(&self, id: i64) -> rusqlite::Result<()> {
@@ -1000,14 +1170,15 @@ impl Store {
     // -- schedules ------------------------------------------------------------
 
     pub fn list_schedules(&self) -> Vec<Schedule> {
-        let conn = self.0.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare(
+        Self::read_schedules(&self.0.lock().unwrap()).unwrap_or_default()
+    }
+
+    fn read_schedules(conn: &Connection) -> rusqlite::Result<Vec<Schedule>> {
+        let mut stmt = conn.prepare(
             "SELECT id, name, time, action, event_type, animation_id, enabled
              FROM schedules ORDER BY time, name",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             Ok(Schedule {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -1017,16 +1188,16 @@ impl Store {
                 animation_id: row.get(5)?,
                 enabled: row.get::<_, i64>(6)? != 0,
             })
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        })?;
+        rows.collect()
     }
 
     /// Insert (id == 0) or update; returns the schedule id.
     pub fn save_schedule(&self, s: &Schedule) -> rusqlite::Result<i64> {
-        let conn = self.0.lock().unwrap();
-        if s.id == 0 {
-            conn.execute(
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = if s.id == 0 {
+            tx.execute(
                 "INSERT INTO schedules(name, time, action, event_type, animation_id, enabled)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -1038,9 +1209,9 @@ impl Store {
                     s.enabled as i64
                 ],
             )?;
-            Ok(conn.last_insert_rowid())
+            tx.last_insert_rowid()
         } else {
-            conn.execute(
+            let changed = tx.execute(
                 "UPDATE schedules SET name = ?2, time = ?3, action = ?4,
                                       event_type = ?5, animation_id = ?6, enabled = ?7
                  WHERE id = ?1",
@@ -1054,8 +1225,13 @@ impl Store {
                     s.enabled as i64
                 ],
             )?;
-            Ok(s.id)
-        }
+            if changed == 0 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            s.id
+        };
+        commit_config(tx)?;
+        Ok(id)
     }
 
     pub fn delete_schedule(&self, id: i64) -> rusqlite::Result<()> {
@@ -1205,6 +1381,7 @@ mod tests {
             .import_bundle(&ImportBundle {
                 animations: vec![ImportAnimation {
                     name: "Imported".into(),
+                    builtin: false,
                     spec: AnimSpec::default(),
                     duration_ms: None,
                 }],
@@ -1216,8 +1393,114 @@ mod tests {
             .unwrap();
         assert!(store.list_animations().iter().any(|a| a.name == "Imported"));
         assert!(store.can_undo_import());
+        store.set_setting("brightness_cap", "33");
         store.undo_import().unwrap();
+        assert_eq!(store.setting("brightness_cap").as_deref(), Some("33"));
         assert!(store.list_animations().iter().all(|a| a.name != "Imported"));
         assert!(!store.can_undo_import());
+    }
+
+    #[test]
+    fn protected_delete_and_duplicate_creation_preserve_rules_and_animations() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let before = store.list_triggers();
+        let anim = store.animation(before[0].animation_id).unwrap();
+        assert!(anim.builtin);
+        assert!(store.delete_animation(anim.id).is_err());
+        assert_eq!(before.len(), store.list_triggers().len());
+        assert!(store
+            .save_animation(&anim.name, &AnimSpec::off(), false, None)
+            .is_err());
+        assert_eq!(anim.spec, store.animation(anim.id).unwrap().spec);
+    }
+
+    #[test]
+    fn scheduled_animation_cannot_be_orphaned_and_idle_is_cleared_on_delete() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let id = store
+            .save_animation("custom", &AnimSpec::off(), false, None)
+            .unwrap();
+        store.set_setting("idle_animation_id", &id.to_string());
+        let schedule = store
+            .save_schedule(&Schedule {
+                id: 0,
+                name: "night".into(),
+                time: "19:00".into(),
+                action: "idle".into(),
+                animation_id: Some(id),
+                event_type: None,
+                enabled: true,
+            })
+            .unwrap();
+        assert!(store.delete_animation(id).is_err());
+        store.delete_schedule(schedule).unwrap();
+        store.delete_animation(id).unwrap();
+        assert_eq!(store.setting("idle_animation_id"), None);
+    }
+
+    #[test]
+    fn animation_and_schedule_limits_allow_replacements_but_reject_new_names() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut bundle = ImportBundle {
+            animations: (store.list_animations().len()..MAX_ANIMATIONS)
+                .map(|i| ImportAnimation {
+                    name: format!("Animation {i}"),
+                    builtin: false,
+                    spec: AnimSpec::off(),
+                    duration_ms: None,
+                })
+                .collect(),
+            schedules: (0..MAX_SCHEDULES)
+                .map(|i| ImportSchedule {
+                    name: format!("Schedule {i}"),
+                    time: "08:00".into(),
+                    action: "emit".into(),
+                    event_type: Some("start".into()),
+                    animation: None,
+                    enabled: true,
+                })
+                .collect(),
+            triggers: vec![],
+            idle_animation: None,
+            idle_mode: None,
+        };
+        store.import_bundle(&bundle).unwrap();
+        bundle.animations.truncate(1);
+        bundle.schedules.truncate(1);
+        store.import_bundle(&bundle).unwrap();
+        assert!(store
+            .save_animation("Extra", &AnimSpec::off(), false, None)
+            .is_err());
+        let mut extra = store.list_schedules().remove(0);
+        extra.id = 0;
+        extra.name = "Extra".into();
+        assert!(store.save_schedule(&extra).is_err());
+        assert_eq!(store.list_animations().len(), MAX_ANIMATIONS);
+        assert_eq!(store.list_schedules().len(), MAX_SCHEDULES);
+    }
+
+    #[test]
+    fn reorder_validates_the_whole_list_atomically() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let ids = || {
+            store
+                .list_triggers()
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>()
+        };
+        let original = ids();
+        let mut reversed = original.clone();
+        reversed.reverse();
+        let mut bad = reversed.clone();
+        bad[0] = bad[1];
+        assert!(store.reorder_triggers(&bad).is_err());
+        assert!(store.reorder_triggers(&bad[1..]).is_err());
+        *bad.last_mut().unwrap() = -1;
+        bad[0] = reversed[0];
+        assert!(store.reorder_triggers(&bad).is_err());
+        assert_eq!(ids(), original);
+        store.reorder_triggers(&reversed).unwrap();
+        assert_eq!(ids(), reversed);
     }
 }
