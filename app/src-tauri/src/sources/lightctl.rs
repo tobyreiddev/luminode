@@ -197,10 +197,14 @@ fn parse_line(line: &str) -> Option<Event> {
         return None;
     }
     let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
-    if let Some(id) = payload.get("session_id") {
-        let id = id.as_str()?;
-        if id.len() > 256 || id.chars().any(char::is_control) {
-            return None;
+    // Only these Claude events use the ID for session tracking. Other
+    // producers are free to use the same key in an arbitrary JSON payload.
+    if source == "claude" && matches!(event_type.as_str(), "active" | "usage") {
+        if let Some(id) = payload.get("session_id") {
+            let id = id.as_str()?;
+            if id.len() > 256 || id.chars().any(char::is_control) {
+                return None;
+            }
         }
     }
     Some(Event::new(source, &event_type, payload))
@@ -209,6 +213,24 @@ fn parse_line(line: &str) -> Option<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_id_validation_is_scoped_to_claude_session_tracking() {
+        let event = parse_line(r#"{"type":"build","payload":{"session_id":42}}"#).unwrap();
+        assert_eq!(event.payload["session_id"], 42);
+        for kind in ["active", "usage"] {
+            for id in [
+                serde_json::json!(42),
+                serde_json::json!("x".repeat(257)),
+                serde_json::json!("bad\nid"),
+            ] {
+                let line = serde_json::json!({
+                    "source":"claude", "type":kind, "payload":{"session_id":id}
+                });
+                assert!(parse_line(&line.to_string()).is_none());
+            }
+        }
+    }
 
     #[test]
     fn only_known_sources_and_sane_types_are_accepted() {

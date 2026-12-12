@@ -2,7 +2,10 @@
 //! stays a thin layer: every command delegates to the store, trigger
 //! engine, or device manager.
 
-use crate::store::{ImportAnimation, ImportBundle, ImportSchedule, ImportTrigger};
+use crate::store::{
+    ImportAnimation, ImportBundle, ImportSchedule, ImportTrigger, MAX_ANIMATIONS, MAX_SCHEDULES,
+    MAX_TRIGGERS,
+};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -863,7 +866,10 @@ fn validate_config(file: &ConfigFile, existing: &[Animation]) -> Result<(), Stri
         return Err(format!("unsupported config version: {}", file.version));
     }
     let file = &file.bundle;
-    if file.animations.len() > 500 || file.triggers.len() > 1_000 || file.schedules.len() > 500 {
+    if file.animations.len() > MAX_ANIMATIONS
+        || file.triggers.len() > MAX_TRIGGERS
+        || file.schedules.len() > MAX_SCHEDULES
+    {
         return Err("config contains too many items".into());
     }
     for (label, names) in [
@@ -957,13 +963,19 @@ pub fn undo_import(state: State<AppState>) -> Result<(), String> {
 /// Store (or, with an empty value, delete) an integration secret in the OS
 /// keychain. Known names: "slack_token", "calendar_ics_url".
 #[tauri::command]
-pub fn set_secret(name: String, value: String) -> Result<(), String> {
+pub fn set_secret(state: State<AppState>, name: String, value: String) -> Result<(), String> {
     crate::secrets::set(&name, &value)?;
-    match name.as_str() {
-        "slack_token" => crate::secrets::SLACK_CHANGED.notify_one(),
-        "calendar_ics_url" => crate::secrets::CALENDAR_CHANGED.notify_one(),
-        _ => {}
-    }
+    // Finish any event already being processed and clear the previous
+    // account before the next poll can start, even if that poll fails.
+    let (source, changes) = match name.as_str() {
+        "slack_token" => ("slack", &crate::secrets::SLACK_CHANGED),
+        "calendar_ics_url" => ("calendar", &crate::secrets::CALENDAR_CHANGED),
+        _ => return Ok(()),
+    };
+    changes.send_modify(|_| {
+        state.health.clear(source);
+        state.triggers.clear_source(source);
+    });
     Ok(())
 }
 
@@ -1111,6 +1123,47 @@ mod tests {
             .set_len(MAX_CONFIG_BYTES + 1)
             .unwrap();
         assert!(matches!(read_config(&path), Err(e) if e.contains("2 MiB")));
+    }
+
+    #[test]
+    fn merged_limits_preserve_export_reorder_and_the_previous_undo() {
+        let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let original = config_json(&store).unwrap();
+        let mut file: ConfigFile = serde_json::from_str(&original).unwrap();
+        let seed_count = file.bundle.triggers.len();
+        file.bundle.triggers = (seed_count..MAX_TRIGGERS)
+            .map(|i| ImportTrigger {
+                name: format!("Rule {i}"),
+                source: "cli".into(),
+                event_type: "build".into(),
+                clear_event_type: None,
+                animation: "Off".into(),
+                priority: 1,
+                duration_ms: None,
+                enabled: true,
+                policy: TriggerPolicy::default(),
+            })
+            .collect();
+        store.import_bundle(&file.bundle).unwrap();
+        let at_limit = config_json(&store).unwrap();
+
+        // The file fits on its own. One new name would push the merged
+        // collection over capacity, after an earlier row was updated.
+        file.bundle.triggers.truncate(2);
+        file.bundle.triggers[0].enabled = false;
+        file.bundle.triggers[1].name = "Extra".into();
+        validate_config(&file, &store.list_animations()).unwrap();
+        assert!(store.import_bundle(&file.bundle).is_err());
+        assert_eq!(config_json(&store).unwrap(), at_limit);
+        let rules = store.list_triggers();
+        let mut extra = rules[0].clone();
+        extra.id = 0;
+        extra.name = "Extra".into();
+        assert!(store.save_trigger(&extra).is_err());
+        let ids: Vec<_> = rules.iter().map(|r| r.id).collect();
+        store.reorder_triggers(&ids).unwrap();
+        store.undo_import().unwrap();
+        assert_eq!(config_json(&store).unwrap(), original);
     }
 
     #[test]
