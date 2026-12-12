@@ -71,7 +71,7 @@ const CODEX_KEYS: &[(&str, &str, bool)] = &[
 ];
 
 fn home() -> PathBuf {
-    std::env::var("HOME").map(PathBuf::from).unwrap_or_default()
+    std::env::home_dir().unwrap_or_default()
 }
 
 pub fn claude_config_path() -> PathBuf {
@@ -129,21 +129,35 @@ pub fn find_lightctl() -> Option<PathBuf> {
 
     candidates
         .into_iter()
-        .find(|p| is_executable(p))
-        .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
+        .find(|p| p.is_absolute() && p.to_str().is_some() && is_executable(p))
 }
 
 /// Does this command line look like our bridge for `agent`?
 fn is_ours(command: &str, agent: &str) -> bool {
-    let trimmed = command.trim();
-    trimmed.contains("lightctl") && trimmed.split_whitespace().last() == Some(agent)
+    let Some((_, arg)) = command.trim().rsplit_once(char::is_whitespace) else {
+        return false;
+    };
+    arg == agent && binary_of(command).is_some()
 }
 
-/// The binary half of a `… /path/to/lightctl claude` command line.
+/// Recognize only a direct invocation. A wrapper or a pipeline belongs to
+/// the user even if one of its arguments happens to be called lightctl.
 fn binary_of(command: &str) -> Option<String> {
-    let (head, _agent) = command.trim().rsplit_once(char::is_whitespace)?;
-    let head = head.trim().trim_matches(['"', '\'']);
-    (!head.is_empty()).then(|| head.to_string())
+    let (head, _) = command.trim().rsplit_once(char::is_whitespace)?;
+    let head = head.trim();
+    let words = shlex::split(head)?;
+    let [binary] = words.as_slice() else {
+        return None;
+    };
+    let path = Path::new(binary);
+    if (!path.is_absolute() && binary != "lightctl") || path.file_name()? != "lightctl" {
+        return None;
+    }
+    let canonical = shlex::try_quote(binary).ok()?;
+    if head != canonical && head != format!("'{binary}'") && head != format!("\"{binary}\"") {
+        return None;
+    }
+    Some(binary.clone())
 }
 
 /// Should an entry we already own be repointed at the binary we just found?
@@ -153,30 +167,56 @@ fn needs_repair(command: &str) -> bool {
     binary_of(command).is_none_or(|b| !is_executable(Path::new(&b)))
 }
 
-fn hook_command(binary: &Path, agent: &str) -> String {
-    format!("{} {agent}", binary.display())
+fn hook_command(binary: &Path, agent: &str) -> Result<String, String> {
+    let path = binary.to_str().ok_or("lightctl path is not valid UTF-8")?;
+    if !binary.is_absolute() || path.chars().any(char::is_control) {
+        return Err("invalid lightctl path".into());
+    }
+    shlex::try_join([path, agent]).map_err(|e| e.to_string())
 }
 
-// ------------------------------------------------------------------ saving
+fn read_config(path: &Path) -> Result<Option<String>, String> {
+    if !path.is_absolute() || path.is_symlink() || (path.exists() && !path.is_file()) {
+        return Err(format!(
+            "Expected a regular, absolute config path at {}",
+            path.display()
+        ));
+    }
+    if path.metadata().is_ok_and(|m| m.len() > 8 * 1024 * 1024) {
+        return Err(format!("{} exceeds 8 MiB", path.display()));
+    }
+    match std::fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
 
-/// Write `contents` over `path`, keeping a `.luminode.bak` copy of what was
-/// there and the original's permissions (config.toml is often 0600 — a
-/// rewrite must not widen it).
-fn write_config(path: &Path, contents: &str) -> Result<(), String> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+// Write both the backup and replacement via private, unique files in
+// the destination directory. Never follow an existing backup symlink.
+fn write_config(path: &Path, original: Option<&str>, contents: &str) -> Result<(), String> {
+    use std::io::Write;
+    let dir = path.parent().ok_or("missing config directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    if read_config(path)?.as_deref() != original {
+        return Err("Config changed during setup. Refresh and try again.".into());
     }
-    let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
-    if path.exists() {
-        let backup = PathBuf::from(format!("{}.luminode.bak", path.display()));
-        std::fs::copy(path, &backup).map_err(|e| format!("backup failed: {e}"))?;
+    if original == Some(contents) {
+        return Ok(());
     }
-    let tmp = PathBuf::from(format!("{}.luminode.tmp", path.display()));
-    std::fs::write(&tmp, contents).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    if let Some(perms) = perms {
-        let _ = std::fs::set_permissions(&tmp, perms);
+    let write = |dest: &Path, data: &str| -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.write_all(data.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(dest)?;
+        Ok(())
+    };
+    if let Some(previous) = original {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(".luminode.bak");
+        write(Path::new(&backup), previous).map_err(|e| format!("backup failed: {e}"))?;
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+    write(path, contents).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 // ------------------------------------------------------------ claude code
@@ -208,12 +248,18 @@ fn claude_commands(root: &serde_json::Value, key: &str) -> Vec<String> {
 
 fn claude_status_at(path: &Path, binary: Option<&Path>) -> HookStatus {
     let mut status = blank_status("claude", "Claude Code", path, binary);
-    let raw = match std::fs::read_to_string(path) {
-        Ok(text) => {
+    let raw = match read_config(path) {
+        Ok(Some(text)) => {
             status.config_exists = true;
             text
         }
-        Err(_) => {
+        Err(e) => {
+            status.status = "error".into();
+            status.message = Some(e);
+            status.items = missing_items(CLAUDE_KEYS);
+            return status;
+        }
+        Ok(None) => {
             status.items = missing_items(CLAUDE_KEYS);
             status.status = "missing".into();
             return status;
@@ -245,7 +291,7 @@ fn claude_status_at(path: &Path, binary: Option<&Path>) -> HookStatus {
                 }
                 .into(),
                 optional,
-                command: ours.cloned().or_else(|| commands.first().cloned()),
+                command: ours.cloned(),
             }
         })
         .collect();
@@ -253,9 +299,10 @@ fn claude_status_at(path: &Path, binary: Option<&Path>) -> HookStatus {
 }
 
 fn install_claude_at(path: &Path, binary: &Path) -> Result<(), String> {
-    let command = hook_command(binary, "claude");
-    let mut root: serde_json::Value = match std::fs::read_to_string(path) {
-        Ok(text) if !text.trim().is_empty() => serde_json::from_str(&text)
+    let command = hook_command(binary, "claude")?;
+    let original = read_config(path)?;
+    let mut root: serde_json::Value = match original.as_deref() {
+        Some(text) if !text.trim().is_empty() => serde_json::from_str(text)
             .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?,
         _ => serde_json::json!({}),
     };
@@ -306,17 +353,20 @@ fn install_claude_at(path: &Path, binary: &Path) -> Result<(), String> {
 
     // The status line is someone's personal real estate: claim it only when
     // it's free or already ours.
-    let statusline_free = root
-        .get("statusLine")
-        .and_then(|s| s.get("command"))
-        .and_then(|c| c.as_str())
-        .is_none_or(|c| is_ours(c, "claude"));
-    if statusline_free {
-        root["statusLine"] = serde_json::json!({ "type": "command", "command": command });
+    match root.get_mut("statusLine") {
+        None => root["statusLine"] = serde_json::json!({ "type": "command", "command": command }),
+        Some(status)
+            if status["command"]
+                .as_str()
+                .is_some_and(|c| is_ours(c, "claude") && needs_repair(c)) =>
+        {
+            status["command"] = serde_json::json!(command);
+        }
+        _ => {}
     }
 
     let json = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
-    write_config(path, &format!("{json}\n"))
+    write_config(path, original.as_deref(), &format!("{json}\n"))
 }
 
 // ------------------------------------------------------------------ codex
@@ -340,12 +390,18 @@ fn codex_commands(doc: &toml_edit::DocumentMut, key: &str) -> Vec<String> {
 
 fn codex_status_at(path: &Path, binary: Option<&Path>) -> HookStatus {
     let mut status = blank_status("codex", "Codex", path, binary);
-    let raw = match std::fs::read_to_string(path) {
-        Ok(text) => {
+    let raw = match read_config(path) {
+        Ok(Some(text)) => {
             status.config_exists = true;
             text
         }
-        Err(_) => {
+        Err(e) => {
+            status.status = "error".into();
+            status.message = Some(e);
+            status.items = missing_items(CODEX_KEYS);
+            return status;
+        }
+        Ok(None) => {
             status.items = missing_items(CODEX_KEYS);
             status.status = "missing".into();
             return status;
@@ -378,8 +434,9 @@ fn codex_status_at(path: &Path, binary: Option<&Path>) -> HookStatus {
 }
 
 fn install_codex_at(path: &Path, binary: &Path) -> Result<(), String> {
-    let command = hook_command(binary, "codex");
-    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let command = hook_command(binary, "codex")?;
+    let original = read_config(path)?;
+    let raw = original.as_deref().unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = raw
         .parse()
         .map_err(|e| format!("{} is not valid TOML: {e}", path.display()))?;
@@ -433,7 +490,7 @@ fn install_codex_at(path: &Path, binary: &Path) -> Result<(), String> {
         }
     }
 
-    write_config(path, &doc.to_string())
+    write_config(path, original.as_deref(), &doc.to_string())
 }
 
 // ------------------------------------------------------------------ shared
@@ -473,15 +530,16 @@ fn finish(mut status: HookStatus) -> HookStatus {
     let required: Vec<&HookItem> = status.items.iter().filter(|i| !i.optional).collect();
     let present = required.iter().filter(|i| i.state == "ours").count();
 
-    status.installed_binary = status
+    let binaries = status
         .items
         .iter()
         .filter(|i| i.state == "ours")
-        .find_map(|i| i.command.as_deref().and_then(binary_of));
-    status.binary_missing = status
-        .installed_binary
-        .as_deref()
-        .is_some_and(|b| !is_executable(Path::new(b)));
+        .filter_map(|i| i.command.as_deref().and_then(binary_of));
+    let missing = binaries
+        .clone()
+        .find(|path| !is_executable(Path::new(path)));
+    status.binary_missing = missing.is_some();
+    status.installed_binary = missing.or_else(|| binaries.into_iter().next());
 
     status.status = if present == 0 {
         "missing"
@@ -620,7 +678,7 @@ mod tests {
         let status = claude_status_at(&config, Some(&binary));
         let statusline = status.items.iter().find(|i| i.key == "statusLine").unwrap();
         assert_eq!(statusline.state, "foreign");
-        assert_eq!(statusline.command.as_deref(), Some("/opt/mine.sh"));
+        assert!(statusline.command.is_none());
         // …and the required hooks still went in, so the verdict is "installed".
         assert_eq!(status.status, "installed");
     }
@@ -773,5 +831,43 @@ mod tests {
         )
         .unwrap();
         assert_eq!(codex_status_at(&config, Some(&binary)).status, "partial");
+    }
+
+    #[test]
+    fn shell_paths_round_trip_and_wrappers_are_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("Toby's builds $1; latest");
+        std::fs::create_dir(&nested).unwrap();
+        let binary = fake_binary(&nested);
+        let cmd = hook_command(&binary, "claude").unwrap();
+        assert_eq!(binary_of(&cmd).as_deref(), binary.to_str());
+        assert!(is_ours(&cmd, "claude"));
+        assert!(!is_ours("echo lightctl claude", "claude"));
+        assert!(!is_ours("/other/lightctl-wrapper claude", "claude"));
+        assert!(!is_ours(
+            "/opt/lightctl claude | /bin/lightctl claude",
+            "claude"
+        ));
+    }
+
+    #[test]
+    fn unreadable_configs_stay_intact_and_backup_links_are_not_followed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let binary = fake_binary(dir.path());
+        std::fs::write(&config, [0xff]).unwrap();
+        assert!(install_codex_at(&config, &binary).is_err());
+        assert_eq!(std::fs::read(&config).unwrap(), [0xff]);
+        let other = dir.path().join("other");
+        std::fs::write(&other, "keep").unwrap();
+        symlink(&other, dir.path().join("config.toml.luminode.bak")).unwrap();
+        std::fs::write(&config, "# my settings").unwrap();
+        install_codex_at(&config, &binary).unwrap();
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "keep");
+        assert_eq!(
+            config.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
