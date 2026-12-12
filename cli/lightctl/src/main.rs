@@ -28,7 +28,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{exit, Command};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn socket_path() -> PathBuf {
     if let Ok(path) = std::env::var("LIGHTCTL_SOCK") {
@@ -55,12 +55,17 @@ fn send_from(source: &str, event_type: &str, payload: serde_json::Value) -> bool
     let Ok(mut stream) = UnixStream::connect(socket_path()) else {
         return false;
     };
+    let timeout = Some(Duration::from_millis(500));
+    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
+        return false;
+    }
     let line = serde_json::json!({ "source": source, "type": event_type, "payload": payload });
-    if writeln!(stream, "{line}").is_err() {
+    let line = format!("{line}\n");
+    if line.len() > 65_536 || stream.write_all(line.as_bytes()).is_err() {
         return false;
     }
     let mut reply = String::new();
-    let _ = BufReader::new(&stream).read_line(&mut reply);
+    let _ = BufReader::new(stream.take(8)).read_line(&mut reply);
     reply.trim() == "ok"
 }
 
@@ -80,6 +85,9 @@ fn main() {
                 send("progress_done", serde_json::Value::Null)
             } else {
                 let percent: f64 = value.parse().unwrap_or_else(|_| usage());
+                if !(0.0..=100.0).contains(&percent) {
+                    usage();
+                }
                 send("progress", serde_json::json!({ "percent": percent }))
             };
             finish(ok);
@@ -118,7 +126,11 @@ fn main() {
 /// status can never interrupt an agent turn.
 fn codex_bridge() -> ! {
     let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
+    if std::io::stdin()
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut input)
+        .is_err()
+    {
         exit(0);
     }
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(&input) {
@@ -149,7 +161,11 @@ fn codex_bridge() -> ! {
 /// Always exits 0: a dead status light must never break Claude Code.
 fn claude_bridge() -> ! {
     let mut input = String::new();
-    if std::io::stdin().read_to_string(&mut input).is_err() {
+    if std::io::stdin()
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut input)
+        .is_err()
+    {
         exit(0);
     }
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&input) else {
@@ -175,8 +191,8 @@ fn claude_bridge() -> ! {
         exit(0);
     }
 
-    // Statusline mode. Runs on every conversation update, so only emit an
-    // event when the (rounded) percentages actually moved.
+    // Statusline mode. Runs on every conversation update, so the listener deduplicates
+    // updates by session and rounded percentages.
     let pct = |window: &str| -> Option<f64> {
         v.get("rate_limits")?
             .get(window)?
@@ -188,7 +204,7 @@ fn claude_bridge() -> ! {
 
     let mut line_parts: Vec<String> = Vec::new();
     if let Some(model) = v.pointer("/model/display_name").and_then(|m| m.as_str()) {
-        line_parts.push(model.to_string());
+        line_parts.push(model.chars().filter(|c| !c.is_control()).collect());
     }
     if session.is_some() || weekly.is_some() {
         if let Some(p) = session {
@@ -198,36 +214,17 @@ fn claude_bridge() -> ! {
             line_parts.push(format!("7d {:.0}%", p));
         }
 
-        let fingerprint = format!(
-            "{} {}",
-            session.map(|p| p.round() as i64).unwrap_or(-1),
-            weekly.map(|p| p.round() as i64).unwrap_or(-1)
-        );
-        // Per-session fingerprint: with several sessions sharing this one
-        // command, a single shared file made them fight — each overwriting the
-        // other's last-seen numbers, so both re-emitted on every tick. Keyed by
-        // session_id they only speak up when their own numbers actually move.
-        let session_id = v.get("session_id").and_then(|s| s.as_str());
-        let state_name = match session_id {
-            Some(s) => format!("claude-usage-{s}.last"),
-            None => "claude-usage.last".to_string(),
-        };
-        let state_file = socket_path().with_file_name(state_name);
-        if std::fs::read_to_string(&state_file).ok().as_deref() != Some(&fingerprint) {
-            let mut payload = serde_json::Map::new();
-            if let Some(p) = session {
-                payload.insert("session".into(), p.into());
-            }
-            if let Some(p) = weekly {
-                payload.insert("weekly".into(), p.into());
-            }
-            if let Some(s) = session_id {
-                payload.insert("session_id".into(), s.into());
-            }
-            if send_from("claude", "usage", serde_json::Value::Object(payload)) {
-                let _ = std::fs::write(&state_file, fingerprint);
-            }
+        let mut payload = serde_json::Map::new();
+        if let Some(p) = session {
+            payload.insert("session".into(), p.into());
         }
+        if let Some(p) = weekly {
+            payload.insert("weekly".into(), p.into());
+        }
+        if let Some(s) = v.get("session_id").and_then(|s| s.as_str()) {
+            payload.insert("session_id".into(), s.into());
+        }
+        send_from("claude", "usage", serde_json::Value::Object(payload));
     }
 
     println!("{}", line_parts.join(" · "));
@@ -243,7 +240,12 @@ fn finish(sent: bool) -> ! {
 }
 
 fn run_wrapped(cmd: &[String]) -> ! {
-    let name = cmd.join(" ");
+    // Arguments can include credentials. Only the executable name belongs
+    // in the live feed and persistent event history.
+    let name = std::path::Path::new(&cmd[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("command");
     send("run_started", serde_json::json!({ "command": name }));
     let started = Instant::now();
 
@@ -252,7 +254,10 @@ fn run_wrapped(cmd: &[String]) -> ! {
 
     match status {
         Ok(status) => {
-            let code = status.code().unwrap_or(-1);
+            use std::os::unix::process::ExitStatusExt;
+            let code = status
+                .code()
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
             let payload = serde_json::json!({
                 "command": name,
                 "exit_code": code,

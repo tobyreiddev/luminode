@@ -9,7 +9,10 @@
 //! data dir; lightctl computes the same path, overridable via
 //! $LIGHTCTL_SOCK on both sides.
 
-use std::path::PathBuf;
+use std::io;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::Semaphore;
@@ -21,33 +24,90 @@ const MAX_LINE_BYTES: usize = 65_536;
 const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
+// A second instance must leave a live listener alone. Only recover a
+// refused socket in a directory controlled by this account.
+async fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+    let uid = rustix::process::geteuid().as_raw();
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent = dir.metadata()?;
+    if parent.uid() != uid || parent.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "use a private socket directory",
+        ));
+    }
+    if let Ok(meta) = path.symlink_metadata() {
+        if !meta.file_type().is_socket() || meta.uid() != uid {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        match tokio::net::UnixStream::connect(path).await {
+            Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                let current = path.symlink_metadata()?;
+                if current.ino() != meta.ino() || current.dev() != meta.dev() {
+                    return Err(io::ErrorKind::AddrInUse.into());
+                }
+                std::fs::remove_file(path)?;
+            }
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::ErrorKind::AddrInUse.into()),
+        }
+    }
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
+// Keep fingerprints in this process. The next statusline update repopulates
+// the gauge after a restart, without writing session IDs into filenames.
+#[derive(Default)]
+struct UsageCache(std::collections::HashMap<String, [Option<i64>; 2]>);
+
+impl UsageCache {
+    fn accept(&mut self, event: &Event) -> bool {
+        if event.source != "claude" {
+            return true;
+        }
+        let session = event.payload["session_id"].as_str().unwrap_or_default();
+        if event.event_type == "active" {
+            self.0.remove(session);
+        }
+        if event.event_type != "usage" {
+            return true;
+        }
+        let values =
+            ["session", "weekly"].map(|key| event.payload[key].as_f64().map(|n| n.round() as i64));
+        if self.0.len() >= 256 {
+            self.0.clear();
+        }
+        self.0.insert(session.to_owned(), values) != Some(values)
+    }
+}
+
 pub fn spawn(sock_path: PathBuf, bus: Bus) {
     tauri::async_runtime::spawn(async move {
-        // A previous run's socket file would make bind fail.
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = match UnixListener::bind(&sock_path) {
+        let listener = match bind_socket(&sock_path).await {
             Ok(l) => l,
             Err(e) => {
                 eprintln!("lightctl: cannot bind {}: {e}", sock_path.display());
                 return;
             }
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) =
-                std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
-            {
-                eprintln!("lightctl: cannot secure {}: {e}", sock_path.display());
-                let _ = std::fs::remove_file(&sock_path);
-                return;
-            }
-        }
-        let permits = std::sync::Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let usage = Arc::new(Mutex::new(UsageCache::default()));
+        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 continue;
             };
+            if !stream
+                .peer_cred()
+                .is_ok_and(|peer| peer.uid() == rustix::process::geteuid().as_raw())
+            {
+                continue;
+            }
+            let usage = Arc::clone(&usage);
             let Ok(permit) = permits.clone().try_acquire_owned() else {
                 continue;
             };
@@ -63,17 +123,20 @@ pub fn spawn(sock_path: PathBuf, bus: Bus) {
                     let reply = match line.as_deref() {
                         Some(line) => match parse_line(line) {
                             Some(ev) => {
-                                let _ = bus.send(ev);
+                                if usage.lock().unwrap().accept(&ev) {
+                                    let _ = bus.send(ev);
+                                }
                                 "ok\n"
                             }
                             None => "err\n",
                         },
                         None => "err\n",
                     };
-                    if tokio::time::timeout(IO_TIMEOUT, write_half.write_all(reply.as_bytes()))
-                        .await
-                        .is_err()
-                    {
+                    if !matches!(
+                        tokio::time::timeout(IO_TIMEOUT, write_half.write_all(reply.as_bytes()))
+                            .await,
+                        Ok(Ok(()))
+                    ) {
                         break;
                     }
                     if line.is_none() {
@@ -120,14 +183,26 @@ fn parse_line(line: &str) -> Option<Event> {
     }
     let v: serde_json::Value = serde_json::from_str(line).ok()?;
     let event_type = v.get("type")?.as_str()?.to_string();
-    let source = v.get("source").and_then(|s| s.as_str()).unwrap_or("cli");
+    let source = match v.get("source") {
+        None => "cli",
+        Some(s) => s.as_str()?,
+    };
     if source != "cli" && source != "claude" && source != "codex" {
         return None;
     }
-    if event_type.is_empty() || event_type.len() > 64 || event_type.chars().any(char::is_control) {
+    if event_type.trim().is_empty()
+        || event_type.len() > 64
+        || event_type.chars().any(char::is_control)
+    {
         return None;
     }
     let payload = v.get("payload").cloned().unwrap_or(serde_json::Value::Null);
+    if let Some(id) = payload.get("session_id") {
+        let id = id.as_str()?;
+        if id.len() > 256 || id.chars().any(char::is_control) {
+            return None;
+        }
+    }
     Some(Event::new(source, &event_type, payload))
 }
 
@@ -152,5 +227,41 @@ mod tests {
             .unwrap()
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn bind_only_replaces_stale_sockets() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let path = dir.path().join("lightctl.sock");
+        std::fs::write(&path, "keep").unwrap();
+        assert!(bind_socket(&path).await.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "keep");
+        let sock = dir.path().join("app.sock");
+        let first = bind_socket(&sock).await.unwrap();
+        assert_eq!(sock.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(bind_socket(&sock).await.is_err());
+        drop(first);
+        assert!(bind_socket(&sock).await.is_ok());
+    }
+
+    #[test]
+    fn usage_deduplicates_per_session_until_the_next_prompt() {
+        let mut cache = UsageCache::default();
+        let usage = |id: &str| {
+            Event::new(
+                "claude",
+                "usage",
+                serde_json::json!({"session_id":id,"weekly":22.2}),
+            )
+        };
+        assert!(cache.accept(&usage("a")));
+        assert!(cache.accept(&usage("b")));
+        assert!(!cache.accept(&usage("a")));
+        assert!(cache.accept(&Event::new(
+            "claude",
+            "active",
+            serde_json::json!({"session_id":"a"})
+        )));
+        assert!(cache.accept(&usage("a")));
     }
 }

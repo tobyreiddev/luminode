@@ -26,7 +26,7 @@ animations. The bridge always exits zero so it cannot break an agent turn.
 
 The app listens on a unix socket
 (`~/Library/Application Support/com.luminode.app/lightctl.sock`, override
-with `LIGHTCTL_SOCK` on both sides). The `lightctl` binary (cli/lightctl)
+with `LIGHTCTL_SOCK` on both sides, in a directory owned by you and writable only by you). The `lightctl` binary (cli/lightctl)
 writes newline-JSON events to it. Lines may carry an optional `"source"`
 (defaults to `"cli"`) — that's how `lightctl claude` emits under the
 `claude` source.
@@ -40,7 +40,7 @@ writes newline-JSON events to it. Lines may carry an optional `"source"`
 | `lightctl claude` (stdin bridge) | `claude/active`, `claude/stopped`, `claude/usage` `{"session","weekly"}` — see README "Integrations" for the hooks/statusline wiring |
 
 `lightctl run` passes the wrapped command's exit code through and still runs
-the command when the app is down — safe to bake into build scripts. Handy
+the command when the app is down. Only the executable basename goes into the event log. Arguments stay local to the process. Handy
 shell helper:
 
 ```sh
@@ -117,9 +117,7 @@ statusline first reports in after app start.
 With several Claude Code sessions open (all sharing the one statusline
 command), the gauge follows the session you most recently prompted in —
 each `claude/active` re-points it — so an idle background session, possibly
-on a different account, can't overwrite your live numbers. The bridge keys
-its "only emit on change" state per session (`claude-usage-<id>.last`) so
-concurrent sessions don't thrash each other's last-seen figures.
+on a different account, can't overwrite your live numbers. The app deduplicates rounded usage updates in memory per session. A new prompt or app restart resets this cache so the gauge can refresh immediately.
 
 ## Planned — implementation notes
 
