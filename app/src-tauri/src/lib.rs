@@ -143,8 +143,8 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     loop {
                         match rx.recv().await {
-                            Ok(ev) => ev.if_current(|ev| {
-                                store.log_event(&ev);
+                            Ok(ev) => ev.if_current(|mut ev| {
+                                ev.log_id = store.log_event(&ev);
                                 let _ = handle.emit("bus:event", &ev);
                                 triggers.on_event(&ev);
                             }),

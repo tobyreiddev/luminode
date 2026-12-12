@@ -22,6 +22,9 @@ pub struct Event {
     /// Milliseconds since the unix epoch.
     #[serde(default = "now_ms")]
     pub ts: i64,
+    /// Shared by the live UI feed and SQLite history, even for identical events.
+    #[serde(rename = "logId", skip_deserializing)]
+    pub log_id: Option<i64>,
     /// Snapshot of the poller's change notification, without any secret.
     #[serde(skip)]
     pub(crate) poll_version: Option<tokio::sync::watch::Receiver<()>>,
@@ -34,6 +37,7 @@ impl Event {
             event_type: event_type.to_string(),
             payload,
             ts: now_ms(),
+            log_id: None,
             poll_version: None,
         }
     }

@@ -27,8 +27,9 @@ export function animationDraft(spec?: AnimSpec) {
     color2: spec?.color2 ? rgbToHex(spec.color2) : fallback,
     speed: spec?.speed ?? 0.5,
     levelPct: (spec?.level ?? 1) * 100,
-    progressPct: spec ? (spec.progress ?? 0) * 100 : 50,
-    progress2Pct: spec ? (spec.progress2 ?? 0) * 100 : 50,
+    // Unset gauges sweep in library thumbnails. Explicit zero is a fixed empty bar.
+    progressPct: !spec ? 50 : spec.progress == null ? null : spec.progress * 100,
+    progress2Pct: !spec ? 50 : spec.progress2 == null ? null : spec.progress2 * 100,
     keyframes: (spec?.keyframes ?? []).map(rgbToHex),
   };
 }
@@ -43,8 +44,8 @@ export function animationSpec(draft: AnimationDraft): AnimSpec {
     color2: TWO_COLOR_EFFECTS.has(effect) ? hexToRgb(color2) : null,
     speed,
     level: levelPct / 100,
-    progress: effect === "progress" || effect === "dual_progress" ? progressPct / 100 : null,
-    progress2: effect === "dual_progress" ? progress2Pct / 100 : null,
+    progress: (effect === "progress" || effect === "dual_progress") && progressPct != null ? progressPct / 100 : null,
+    progress2: effect === "dual_progress" && progress2Pct != null ? progress2Pct / 100 : null,
     keyframes: effect === "keyframes" ? keyframes.map(hexToRgb) : null,
   };
 }

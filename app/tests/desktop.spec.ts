@@ -1,9 +1,12 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test as base, type Page } from "@playwright/test";
+
+const test = base.extend<{ legacy: boolean }>({ legacy: [false, { option: true }] });
 
 type Call = { command: string; args: Record<string, unknown> };
 declare global {
   interface Window {
     calls: Call[];
+    emitLive: () => void;
     failCommand?: string;
     dialogReply?: "Ok" | "Cancel";
   }
@@ -13,16 +16,16 @@ async function calls(page: Page, name: string) {
   return page.evaluate((key) => window.calls.filter((c) => c.command === key).map((c) => c.args), name);
 }
 
-test.beforeEach(async ({ page }) => {
+test.beforeEach(async ({ page, legacy }) => {
   // Exercise the shipped static client without serial hardware, OS dialogs,
   // network credentials or writes to the user's desktop configuration.
-  await page.addInitScript(() => {
+  await page.addInitScript((legacy) => {
     window.calls = [];
     const animation = {
       id: 1, name: "Progress", builtin: true, durationMs: 2500,
       spec: {
         effect: "dual_progress", color: [255, 80, 20], color2: [20, 40, 255],
-        level: 0.8, speed: 0.5, progress: 0.3, progress2: 0.7, keyframes: null,
+        level: 0.8, speed: 0.5, progress: legacy ? null : 0.3, progress2: legacy ? null : 0.7, keyframes: null,
       },
     };
     const rules = [1, 2].map((id) => ({
@@ -31,6 +34,7 @@ test.beforeEach(async ({ page }) => {
       animationId: 1, durationMs: null,
       policy: { profile: "Default", payloadPath: null, payloadEquals: null, cooldownMs: null },
     }));
+    const live = { logId: 2, source: "time", type: "sunset", ts: 1200, payload: {} };
     const replies: Record<string, unknown> = {
       get_status: { connected: false, port: null },
       get_app_settings: {
@@ -41,21 +45,26 @@ test.beforeEach(async ({ page }) => {
       list_animations: [animation], list_triggers: rules,
       list_schedules: [{ id: 1, name: "Evening", time: "19:00", action: "emit", eventType: "sunset", animationId: null, enabled: true }],
       list_profiles: ["Default", "Work"], get_active_profile: "Default",
-      get_quiet_hours: { enabled: false, start: "21:00", end: "07:00" },
+      get_quiet_hours: { enabled: false, start: legacy ? "07:00" : "21:00", end: "07:00" },
       get_idle_mode: "animation", get_idle_animation: 1,
       get_active: { activeName: "Idle (Progress)", overlays: [], snoozedUntilMs: null, quietHoursActive: false },
-      recent_events: [{ source: "cli", type: "run_started", ts: 1200, payload: { value: "x".repeat(200) } }],
+      recent_events: [live, { logId: 1, source: "cli", type: "run_started", ts: 1200, payload: { value: "x".repeat(200) } }],
       preview_animation: { frames: ["ff8010".repeat(33)], durationMs: 500 },
       has_secret: true, integration_health: [], integration_catalog: [],
       hook_status: [{ agent: "claude", name: "Claude Code", status: "missing", items: [], configPath: "/Users/" + "a".repeat(80) + "/settings.json" }],
       known_devices: [], can_undo_import: false, firmware_compatibility: null,
     };
+    const callbacks: Array<(event: unknown) => void> = [];
     Object.assign(window, {
       __TAURI_INTERNALS__: {
-        transformCallback: () => 1,
+        transformCallback: (callback: (event: unknown) => void) => callbacks.push(callback) - 1,
         invoke: async (command: string, args: Record<string, unknown> = {}) => {
           window.calls.push({ command, args: JSON.parse(JSON.stringify(args)) });
           if (command === window.failCommand) throw new Error("Test write failed");
+          if (command === "plugin:event|listen" && args.event === "bus:event") {
+            window.emitLive = () => callbacks[args.handler as number]({ payload: live });
+            window.emitLive();
+          }
           if (command === "plugin:dialog|message") return window.dialogReply ?? "Cancel";
           if (command === "reorder_triggers") {
             replies.list_triggers = (args.ids as number[]).map((id, idx) => ({
@@ -66,9 +75,20 @@ test.beforeEach(async ({ page }) => {
         },
       },
     });
-  });
+  }, legacy);
   await page.goto("/");
   await expect(page.getByText("Idle (Progress)", { exact: true })).toBeVisible();
+});
+
+test("history keeps distinct events in the same millisecond and deduplicates live rows", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  await page.getByText("Advanced — simulate & event log").click();
+  const rows = page.locator(".log li");
+  await expect(rows).toHaveCount(2);
+  await page.evaluate(() => window.emitLive());
+  await expect(rows).toHaveCount(2);
+  await expect(rows.first()).toContainText("time/sunset");
+  await expect(rows.last()).toContainText("cli/run_started");
 });
 
 test("minimum window fits all sections, long paths and event payloads", async ({ page }) => {
@@ -95,6 +115,58 @@ test("editing a gauge preserves both progress values and releases the preview on
   await page.getByRole("button", { name: "Save", exact: true }).click();
   expect((await calls(page, "update_animation"))[0]).toMatchObject({
     durationMs: 2500, spec: { progress: 0.3, progress2: 0.7 },
+  });
+});
+
+test("toggling quiet hours uses the saved times and discards invalid drafts", async ({ page }) => {
+  await page.getByRole("button", { name: "Settings" }).click();
+  const toggle = page.getByRole("switch", { name: "Quiet hours" });
+  const save = page.getByRole("button", { name: "Save times" });
+  await toggle.click();
+  await page.getByLabel("From").fill("19:30");
+  await save.click();
+  await page.getByLabel("Until").fill("19:30");
+  await expect(save).toBeDisabled();
+  await toggle.click();
+  await toggle.click();
+  await expect(page.getByLabel("Until")).toHaveValue("07:00");
+  expect(await calls(page, "set_quiet_hours")).toEqual([
+    { enabled: true, start: "21:00", end: "07:00" },
+    { enabled: true, start: "19:30", end: "07:00" },
+    { enabled: false, start: "19:30", end: "07:00" },
+    { enabled: true, start: "19:30", end: "07:00" },
+  ]);
+});
+
+test.describe("settings from earlier versions", () => {
+  test.use({ legacy: true });
+
+  test("quiet hours can be re-enabled after equal times were saved", async ({ page }) => {
+    await page.getByRole("button", { name: "Settings" }).click();
+    await page.getByRole("switch", { name: "Quiet hours" }).click();
+    expect(await calls(page, "set_quiet_hours")).toEqual([{ enabled: true, start: "22:00", end: "07:00" }]);
+    await expect(page.getByLabel("From")).toHaveValue("22:00");
+    await expect(page.getByLabel("Until")).toHaveValue("07:00");
+  });
+
+  test("renaming an unset gauge preserves null and setting one slider to zero is explicit", async ({ page }) => {
+    await page.getByRole("button", { name: "Rules" }).click();
+    const edit = page.getByRole("button", { name: "Edit animation" });
+    const editor = page.locator(".rule-expanded");
+    const save = editor.getByRole("button", { name: "Save", exact: true });
+    await edit.click();
+    await editor.getByLabel("Name").fill("Renamed");
+    await save.click();
+    expect((await calls(page, "update_animation"))[0]).toMatchObject({
+      name: "Renamed", spec: { progress: null, progress2: null },
+    });
+    await edit.click();
+    await editor.getByLabel("Right %").fill("42");
+    await editor.getByLabel("Right %").fill("0");
+    await save.click();
+    expect((await calls(page, "update_animation"))[1]).toMatchObject({
+      spec: { progress: null, progress2: 0 },
+    });
   });
 });
 

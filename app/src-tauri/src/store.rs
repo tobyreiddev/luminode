@@ -1183,12 +1183,16 @@ impl Store {
 
     // -- event log ------------------------------------------------------------
 
-    pub fn log_event(&self, ev: &Event) {
+    pub fn log_event(&self, ev: &Event) -> Option<i64> {
         let conn = self.0.lock().unwrap();
-        let _ = conn.execute(
+        // Keep delivering live events if logging fails. Only a successful
+        // insert can be matched to a row in the startup snapshot.
+        conn.execute(
             "INSERT INTO event_log(ts_ms, source, event_type, payload) VALUES (?1, ?2, ?3, ?4)",
             params![ev.ts, ev.source, ev.event_type, ev.payload.to_string()],
-        );
+        )
+        .ok()?;
+        Some(conn.last_insert_rowid())
     }
 
     pub fn clear_events(&self) -> rusqlite::Result<()> {
@@ -1215,7 +1219,7 @@ impl Store {
     pub fn recent_events(&self, limit: u32) -> Vec<Event> {
         let conn = self.0.lock().unwrap();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT ts_ms, source, event_type, payload FROM event_log
+            "SELECT ts_ms, source, event_type, payload, id FROM event_log
              ORDER BY id DESC LIMIT ?1",
         ) else {
             return Vec::new();
@@ -1223,6 +1227,7 @@ impl Store {
         stmt.query_map(params![limit], |row| {
             let payload: Option<String> = row.get(3)?;
             Ok(Event {
+                log_id: Some(row.get(4)?),
                 poll_version: None,
                 ts: row.get(0)?,
                 source: row.get(1)?,
@@ -1313,6 +1318,20 @@ mod tests {
         store.select_idle_animation(id).unwrap();
         assert_eq!(store.setting("idle_mode").as_deref(), Some("animation"));
         assert_eq!(store.setting("idle_animation_id"), Some(id.to_string()));
+    }
+
+    #[test]
+    fn identical_events_have_distinct_ids_shared_by_the_live_feed_and_history() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let event = Event::new("time", "sunset", serde_json::Value::Null);
+        let first = store.log_event(&event).unwrap();
+        let second = store.log_event(&event).unwrap();
+        assert_ne!(first, second);
+        let history = store.recent_events(2);
+        assert_eq!(history[0].log_id, Some(second));
+        assert_eq!(history[1].log_id, Some(first));
+        assert_eq!(history[0].ts, history[1].ts);
+        assert_eq!(serde_json::to_value(&history[0]).unwrap()["logId"], second);
     }
 
     #[test]
