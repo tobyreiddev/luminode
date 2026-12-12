@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
-  import type { AnimSpec } from "$lib/types";
+  import type { AnimSpec } from "#lib/types.ts";
 
   let { spec }: { spec: AnimSpec } = $props();
 
