@@ -3,9 +3,9 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
-  import AnimThumb from "$lib/AnimThumb.svelte";
-  import Logo from "$lib/Logo.svelte";
-  import Toggle from "$lib/Toggle.svelte";
+  import AnimThumb from "#lib/AnimThumb.svelte";
+  import Logo from "#lib/Logo.svelte";
+  import Toggle from "#lib/Toggle.svelte";
   import {
     rgbToHex,
     hexToRgb,
@@ -22,7 +22,7 @@
     type IntegrationDescriptor,
     type HookStatus,
     type KnownDevice,
-  } from "$lib/types";
+  } from "#lib/types.ts";
 
   const NUM_LEDS = 33;
   const EFFECTS = ["off", "solid", "breathe", "rainbow", "chase", "sparkle", "flash", "gradient", "progress", "dual_progress"];
