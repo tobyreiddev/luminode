@@ -18,6 +18,10 @@ use std::sync::{Arc, Mutex};
 use crate::animation::AnimSpec;
 use crate::events::Event;
 
+pub const MAX_ANIMATIONS: usize = 500;
+pub const MAX_TRIGGERS: usize = 1_000;
+pub const MAX_SCHEDULES: usize = 500;
+
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
 
@@ -352,6 +356,22 @@ impl Store {
             END;
             ",
         )?;
+        // Enforce the portable limits on actual inserts, including those inside
+        // an import transaction. Replacing an existing name at capacity is OK.
+        // Temporary triggers follow this build's limits without a schema migration.
+        for (table, limit) in [
+            ("animations", MAX_ANIMATIONS),
+            ("triggers", MAX_TRIGGERS),
+            ("schedules", MAX_SCHEDULES),
+        ] {
+            conn.execute_batch(&format!(
+                "CREATE TEMP TRIGGER limit_{table} AFTER INSERT ON {table}
+                 WHEN (SELECT COUNT(*) FROM {table}) > {limit}
+                 BEGIN
+                    SELECT RAISE(ABORT, 'Configuration supports at most {limit} {table}');
+                 END;"
+            ))?;
+        }
         let store = Self(Arc::new(Mutex::new(conn)));
         store.seed_if_new();
         store.seed_claude();
@@ -1012,7 +1032,7 @@ impl Store {
         let count =
             tx.query_row("SELECT COUNT(*) FROM triggers", [], |r| r.get::<_, u32>(0))? as usize;
         if count != ids.len()
-            || count > 1000
+            || count > MAX_TRIGGERS
             || ids.iter().collect::<std::collections::HashSet<_>>().len() != count
         {
             return Err(rusqlite::Error::InvalidQuery);
@@ -1302,6 +1322,47 @@ mod tests {
         store.delete_schedule(schedule).unwrap();
         store.delete_animation(id).unwrap();
         assert_eq!(store.setting("idle_animation_id"), None);
+    }
+
+    #[test]
+    fn animation_and_schedule_limits_allow_replacements_but_reject_new_names() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut bundle = ImportBundle {
+            animations: (store.list_animations().len()..MAX_ANIMATIONS)
+                .map(|i| ImportAnimation {
+                    name: format!("Animation {i}"),
+                    builtin: false,
+                    spec: AnimSpec::off(),
+                    duration_ms: None,
+                })
+                .collect(),
+            schedules: (0..MAX_SCHEDULES)
+                .map(|i| ImportSchedule {
+                    name: format!("Schedule {i}"),
+                    time: "08:00".into(),
+                    action: "emit".into(),
+                    event_type: Some("start".into()),
+                    animation: None,
+                    enabled: true,
+                })
+                .collect(),
+            triggers: vec![],
+            idle_animation: None,
+            idle_mode: None,
+        };
+        store.import_bundle(&bundle).unwrap();
+        bundle.animations.truncate(1);
+        bundle.schedules.truncate(1);
+        store.import_bundle(&bundle).unwrap();
+        assert!(store
+            .save_animation("Extra", &AnimSpec::off(), false, None)
+            .is_err());
+        let mut extra = store.list_schedules().remove(0);
+        extra.id = 0;
+        extra.name = "Extra".into();
+        assert!(store.save_schedule(&extra).is_err());
+        assert_eq!(store.list_animations().len(), MAX_ANIMATIONS);
+        assert_eq!(store.list_schedules().len(), MAX_SCHEDULES);
     }
 
     #[test]
