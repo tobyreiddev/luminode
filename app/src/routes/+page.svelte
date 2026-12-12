@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-  import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
+  import { confirm } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
   import AnimThumb from "#lib/AnimThumb.svelte";
   import Logo from "#lib/Logo.svelte";
@@ -406,7 +406,7 @@
   async function deleteAnimation(id: number) {
     const animation = animations.find((a) => a.id === id);
     const affected = triggers.filter((t) => t.animationId === id).length;
-    if (!confirm(`Delete “${animation?.name ?? "animation"}”?${affected ? ` This also removes ${affected} trigger(s).` : ""}`)) return;
+    if (!await confirm(`Delete “${animation?.name ?? "animation"}”?${affected ? ` This also removes ${affected} trigger(s).` : ""}`)) return;
     try { await invoke("delete_animation", { id }); } catch (e) { reportError(e); return; }
     animations = await invoke("list_animations");
     triggers = await invoke("list_triggers");
@@ -473,7 +473,7 @@
     triggers = await invoke("list_triggers");
   }
   async function deleteTrigger(id: number) {
-    if (!confirm("Delete this trigger?")) return;
+    if (!await confirm("Delete this trigger?")) return;
     await invoke("delete_trigger", { id });
     editingTrigger = null;
     expandedRuleId = null;
@@ -599,22 +599,21 @@
     schedules = await invoke("list_schedules");
   }
   async function deleteSchedule(id: number) {
-    if (!confirm("Delete this schedule?")) return;
+    if (!await confirm("Delete this schedule?")) return;
     await invoke("delete_schedule", { id });
     schedules = await invoke("list_schedules");
   }
 
   // -- config export/import --
   async function exportConfig() {
-    const path = await saveDialog({ defaultPath: "luminode-config.json", filters: [{ name: "Luminode config", extensions: ["json"] }] });
-    if (!path) return;
-    try { await invoke("export_config", { path }); notify("Config exported"); } catch (e) { reportError(e); }
+    try {
+      if (await invoke<boolean>("export_config")) notify("Config exported");
+    } catch (e) { reportError(e); }
   }
   async function importConfig() {
-    const path = await openDialog({ multiple: false, filters: [{ name: "Luminode config", extensions: ["json"] }] });
-    if (typeof path !== "string") return;
     try {
-      const summary: string = await invoke("import_config", { path });
+      const summary = await invoke<string | null>("import_config");
+      if (!summary) return;
       notify(summary);
       canUndoImport = true;
     } catch (e) { reportError(e); return; }
@@ -625,6 +624,7 @@
   }
   async function undoImport() {
     try {
+      if (!await confirm("Restore animations, rules, schedules and idle settings from before the last import? Later edits to these items will be lost.")) return;
       await invoke("undo_import");
       canUndoImport = false;
       animations = await invoke("list_animations"); triggers = await invoke("list_triggers"); schedules = await invoke("list_schedules");
@@ -633,9 +633,9 @@
     } catch (e) { reportError(e); }
   }
   async function exportDiagnostics() {
-    const path = await saveDialog({ defaultPath: "luminode-diagnostics.json", filters: [{ name: "JSON", extensions: ["json"] }] });
-    if (!path) return;
-    try { await invoke("export_diagnostics", { path }); notify("Redacted diagnostics exported"); } catch (e) { reportError(e); }
+    try {
+      if (await invoke<boolean>("export_diagnostics")) notify("Redacted diagnostics exported");
+    } catch (e) { reportError(e); }
   }
 
   // -- device / misc --
@@ -654,7 +654,7 @@
     notify("Event fired");
   }
   async function clearHistory() {
-    if (!confirm("Clear the complete event history?")) return;
+    if (!await confirm("Clear the complete event history?")) return;
     try { await invoke("clear_events"); events = []; notify("Event history cleared"); } catch (e) { reportError(e); }
   }
   async function replayEvent(event: BusEvent) {
