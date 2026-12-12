@@ -741,6 +741,20 @@ impl Store {
         );
     }
 
+    pub fn brightness(&self) -> u8 {
+        self.setting("brightness")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64)
+    }
+    pub fn brightness_cap(&self) -> u8 {
+        self.setting("brightness_cap")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(255)
+    }
+    pub fn capped_brightness(&self) -> u8 {
+        self.brightness().min(self.brightness_cap())
+    }
+
     // -- device identity ----------------------------------------------------
 
     pub fn device_serial_number(&self) -> Option<String> {
@@ -750,6 +764,17 @@ impl Store {
         })
         .ok()
         .flatten()
+    }
+
+    pub fn matches_device(&self, serial: Option<&str>, port: &str) -> bool {
+        let conn = self.0.lock().unwrap();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM device WHERE serial_number = ?1
+            OR (serial_number IS NULL AND last_port = ?2 AND ?1 IS NULL))",
+            params![serial, port],
+            |row| row.get(0),
+        )
+        .unwrap_or(false)
     }
 
     pub fn save_device_identity(
@@ -777,6 +802,10 @@ impl Store {
                 crate::events::now_ms()
             ],
         );
+        let _ = conn.execute(
+            "DELETE FROM settings WHERE key='manual_device_selection'",
+            [],
+        );
         let identity = serial_number.unwrap_or(port);
         let _ = conn.execute(
             "INSERT INTO devices(identity,serial_number,last_port,led_count,fw_version,last_seen_ms)
@@ -803,9 +832,14 @@ impl Store {
         .unwrap_or_default()
     }
 
-    pub fn clear_device_identity(&self) {
-        let conn = self.0.lock().unwrap();
-        let _ = conn.execute("DELETE FROM device WHERE id = 1", []);
+    pub fn clear_device_identity(&self) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM devices WHERE identity = (SELECT COALESCE(serial_number,last_port) FROM device WHERE id=1);
+             DELETE FROM device WHERE id=1;
+             INSERT OR REPLACE INTO settings(key,value) VALUES ('manual_device_selection','true');")?;
+        tx.commit()
     }
 
     // -- animations -----------------------------------------------------------
@@ -1327,5 +1361,20 @@ mod tests {
         assert_eq!(ids(), original);
         store.reorder_triggers(&reversed).unwrap();
         assert_eq!(ids(), reversed);
+    }
+
+    #[test]
+    fn cap_survives_reopen_without_changing_requested_brightness() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lighting.db");
+        let store = Store::open(&path).unwrap();
+        store.set_setting("brightness_cap", "25");
+        assert_eq!(store.brightness(), 64);
+        assert_eq!(store.capped_brightness(), 25);
+        store.set_setting("brightness", "200");
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.capped_brightness(), 25);
+        assert_eq!(store.brightness(), 200);
     }
 }

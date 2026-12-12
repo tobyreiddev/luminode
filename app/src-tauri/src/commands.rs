@@ -200,13 +200,27 @@ pub fn list_candidates(state: State<AppState>) -> Vec<PortCandidate> {
 #[tauri::command]
 pub fn adopt_device(state: State<AppState>, port: String) -> Result<(), String> {
     validate_text(&port, "device port", 512)?;
-    let _ = state.device_tx.try_send(DeviceMsg::Adopt(port));
-    Ok(())
+    if !state
+        .candidates
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|c| c.port == port)
+    {
+        return Err("Select a currently detected USB device".into());
+    }
+    state
+        .device_tx
+        .try_send(DeviceMsg::Adopt(port))
+        .map_err(|_| "Device is busy. Try again.".into())
 }
 
 #[tauri::command]
-pub fn forget_device(state: State<AppState>) {
-    let _ = state.device_tx.try_send(DeviceMsg::Forget);
+pub fn forget_device(state: State<AppState>) -> Result<(), String> {
+    state
+        .device_tx
+        .try_send(DeviceMsg::Forget)
+        .map_err(|_| "Device is busy. Try again.".into())
 }
 
 #[tauri::command]
@@ -227,7 +241,7 @@ pub fn clear_manual(state: State<AppState>) {
 pub fn set_brightness(state: State<AppState>, value: u8) {
     // The user-set value is stored as given; the brightness *cap* (Devices ›
     // Power & Calibration) is applied on top so the strip never exceeds it.
-    let capped = value.min(brightness_cap(&state));
+    let capped = value.min(state.store.brightness_cap());
     state.engine.set_brightness(capped);
     state.store.set_setting("brightness", &value.to_string());
     state.triggers.note_activity();
@@ -237,19 +251,7 @@ pub fn set_brightness(state: State<AppState>, value: u8) {
 pub fn get_brightness(state: State<AppState>) -> u8 {
     // Report the user's set value (may exceed the live capped output), so the
     // slider position is stable when the cap changes.
-    state
-        .store
-        .setting("brightness")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or_else(|| state.engine.brightness.load(Ordering::Relaxed))
-}
-
-fn brightness_cap(state: &AppState) -> u8 {
-    state
-        .store
-        .setting("brightness_cap")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(255)
+    state.store.brightness()
 }
 
 /// Master power. Off drives the device to brightness 0 (darkening native
@@ -273,8 +275,7 @@ pub fn set_brightness_cap(state: State<AppState>, value: u8) -> Result<(), Strin
         .store
         .set_setting("brightness_cap", &value.to_string());
     // Re-clamp the current set brightness against the new cap.
-    let current = get_brightness(state.clone());
-    state.engine.set_brightness(current.min(value));
+    state.engine.set_brightness(state.store.capped_brightness());
     Ok(())
 }
 
@@ -386,7 +387,7 @@ pub fn get_app_settings(app: tauri::AppHandle, state: State<AppState>) -> AppSet
     AppSettings {
         power: state.engine.power(),
         brightness: get_brightness(state.clone()),
-        brightness_cap: get_u8("brightness_cap", 255),
+        brightness_cap: state.store.brightness_cap(),
         gain: [
             get_u8("gain_r", 255),
             get_u8("gain_g", 255),

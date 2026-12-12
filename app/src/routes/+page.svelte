@@ -211,7 +211,6 @@
   async function onBrightnessCap() {
     try {
       await invoke("set_brightness_cap", { value: brightnessCap });
-      if (brightness > brightnessCap) brightness = brightnessCap;
     } catch (e) {
       reportError(e);
     }
@@ -639,7 +638,7 @@
 
   // -- device / misc --
   async function adopt(port: string) {
-    await invoke("adopt_device", { port });
+    await invoke("adopt_device", { port }).catch(reportError);
   }
   async function snooze(minutes: number) {
     await invoke("snooze", { minutes });
@@ -694,6 +693,7 @@
       listen<ActiveState>("engine:active", (e) => (active = e.payload)),
       listen<BusEvent>("bus:event", (e) => {
         events = [e.payload, ...events].slice(0, 100);
+        if (e.payload.source === "device" && e.payload.type === "forget_failed") reportError("Could not forget the device");
         if (e.payload.source === "time") loadIdle();
         if (e.payload.source === "slack" || e.payload.source === "calendar") {
           invoke<IntegrationHealth[]>("integration_health").then((value) => (integrationHealth = value));
@@ -772,7 +772,8 @@
           <span class="label">BRIGHTNESS</span>
           <span class="value">{pct(brightness)}%</span>
         </div>
-        <input class="slider" type="range" min="0" max={brightnessCap} step="1" bind:value={brightness} onchange={onBrightness} style="--fill:{pct(brightness, brightnessCap)}%" />
+        <input class="slider" type="range" min="0" max="255" aria-label="Brightness" step="1" bind:value={brightness} onchange={onBrightness} style="--fill:{pct(brightness)}%" />
+        {#if brightness > brightnessCap}<small class="dim">Capped at {pct(brightnessCap)}%</small>{/if}
       </div>
     </div>
   </aside>
@@ -797,9 +798,9 @@
         {#if !status.connected && candidates.length === 0}
           <aside class="banner notice"><strong>Connect your Luminode</strong><span>Plug in the Arduino over USB — the app discovers it automatically. Everything below still previews without hardware.</span></aside>
         {/if}
-        {#if !status.connected && candidates.length > 1}
+        {#if !status.connected && candidates.length > 0}
           <div class="card picker">
-            <span class="label">Multiple devices found — pick yours</span>
+            <span class="label">Choose a device to connect</span>
             <div class="row wrap">{#each candidates as c}<button onclick={() => adopt(c.port)}>{c.product ?? "Unknown"} · {c.port}</button>{/each}</div>
           </div>
         {/if}
@@ -1059,7 +1060,8 @@
             <label class="field">
               <span class="label">Serial port</span>
               {#if candidates.length > 0}
-                <select value={status.port} onchange={(e) => adopt((e.target as HTMLSelectElement).value)}>
+                <select value={status.port ?? ""} onchange={(e) => adopt(e.currentTarget.value)}>
+                  {#if !status.port}<option disabled value="">Select a port…</option>{/if}
                   {#if status.port}<option value={status.port}>{status.port}</option>{/if}
                   {#each candidates.filter((c) => c.port !== status.port) as c}<option value={c.port}>{c.port}</option>{/each}
                 </select>
@@ -1081,19 +1083,19 @@
           <span class="label">POWER &amp; CALIBRATION</span>
           <div class="cal-row">
             <div class="row between"><span>Brightness cap</span><span class="mono dim">{pct(brightnessCap)}%</span></div>
-            <input class="slider" type="range" min="26" max="255" step="1" bind:value={brightnessCap} onchange={onBrightnessCap} style="--fill:{pct(brightnessCap)}%" />
+            <input class="slider" type="range" aria-label="Brightness cap" min="10" max="255" step="1" bind:value={brightnessCap} onchange={onBrightnessCap} style="--fill:{pct(brightnessCap)}%" />
           </div>
           {#each ["Red", "Green", "Blue"] as name, ch}
             <div class="cal-row">
               <div class="row between"><span>{name} gain</span><span class="mono dim">{pct(gain[ch])}%</span></div>
-              <input class="slider" type="range" min="0" max="255" step="1" value={gain[ch]} oninput={(e) => (gain[ch] = Number((e.target as HTMLInputElement).value))} onchange={(e) => setGain(ch, Number((e.target as HTMLInputElement).value))} style="--fill:{pct(gain[ch])}%" />
+              <input class="slider" type="range" min="0" max="255" step="1" aria-label={name + " gain"} value={gain[ch]} oninput={(e) => (gain[ch] = Number((e.target as HTMLInputElement).value))} onchange={(e) => setGain(ch, Number((e.target as HTMLInputElement).value))} style="--fill:{pct(gain[ch])}%" />
             </div>
           {/each}
           <p class="hint">Calibration is stored on the app and re-sent to the strip on every connect. It applies to every effect.</p>
         </div>
 
         {#if status.connected}
-          <div class="card row between"><span class="dim">Forget this device and stop auto-reconnecting.</span><button onclick={() => invoke("forget_device")}>Forget device</button></div>
+          <div class="card row between"><span class="dim">Forget this device and stop auto-reconnecting.</span><button onclick={() => invoke("forget_device").catch(reportError)}>Forget device</button></div>
         {/if}
 
         {#if knownDevices.length > 0}

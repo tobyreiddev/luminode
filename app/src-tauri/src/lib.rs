@@ -62,10 +62,7 @@ pub fn run() {
             std::fs::create_dir_all(&data_dir)?;
             let store = Store::open(&data_dir.join("luminode.db"))?;
 
-            let initial_brightness = store
-                .setting("brightness")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(64u8);
+            let initial_brightness = store.capped_brightness();
 
             let tray_animation = store
                 .setting("tray_animation")
@@ -88,6 +85,9 @@ pub fn run() {
             };
 
             let bus = events::new_bus();
+            // Sources publish initial state immediately. Subscribe before
+            // starting any of them or those transitions are lost.
+            let mut rx = bus.subscribe();
             let engine = Arc::new(EngineShared::new(
                 initial_brightness,
                 tray_animation,
@@ -135,7 +135,6 @@ pub fn run() {
             // Bus subscriber: feed the trigger engine, the event log, and
             // the UI's live feed from every event.
             {
-                let mut rx = bus.subscribe();
                 let triggers = trigger_engine.clone();
                 let store = store.clone();
                 let handle = app.handle().clone();

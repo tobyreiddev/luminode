@@ -93,7 +93,7 @@ pub struct DeviceStatus {
     pub protocol_version: Option<u8>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct PortCandidate {
     pub port: String,
@@ -219,23 +219,16 @@ fn run(ctx: DeviceCtx, rx: Receiver<DeviceMsg>) {
     loop {
         // Wait briefly for work; timeout keeps the read/heartbeat/scan loops
         // ticking even when nobody is sending commands.
-        match rx.recv_timeout(Duration::from_millis(15)) {
-            Ok(msg) => handle_msg(&ctx, &mut conn, &mut prober, msg),
-            Err(RecvTimeoutError::Timeout) => {}
+        let first = match rx.recv_timeout(Duration::from_millis(15)) {
+            Ok(msg) => Some(msg),
+            Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
-        }
-        // Drain anything queued behind the first message, keeping only the
-        // newest frame — stale frames are dropped, commands all apply.
-        let mut latest_frame: Option<String> = None;
-        while let Ok(msg) = rx.try_recv() {
-            if let DeviceMsg::Frame(hex) = msg {
-                latest_frame = Some(hex);
-            } else {
+        };
+        // Limit draining so busy producers cannot starve the heartbeat.
+        if let Some(first) = first {
+            for msg in coalesce(std::iter::once(first).chain(rx.try_iter().take(8))) {
                 handle_msg(&ctx, &mut conn, &mut prober, msg);
             }
-        }
-        if let Some(hex) = latest_frame {
-            handle_msg(&ctx, &mut conn, &mut prober, DeviceMsg::Frame(hex));
         }
 
         // Probe workers report here, even long-abandoned ones.
@@ -270,11 +263,30 @@ fn run(ctx: DeviceCtx, rx: Receiver<DeviceMsg>) {
             if !healthy {
                 disconnect(&ctx, &mut conn, "device stopped responding");
             }
-        } else if prober.inflight.is_none() && last_scan.elapsed() >= RESCAN_INTERVAL {
+        }
+        if last_scan.elapsed() >= RESCAN_INTERVAL {
             last_scan = Instant::now();
-            try_discover(&ctx, &mut probes, &mut prober);
+            try_discover(&ctx, &mut probes, &mut prober, conn.is_none());
         }
     }
+}
+
+fn coalesce(messages: impl Iterator<Item = DeviceMsg>) -> Vec<DeviceMsg> {
+    let mut batch = Vec::new();
+    let mut frame = None;
+    for msg in messages {
+        match msg {
+            DeviceMsg::Frame(_) => {
+                frame = Some(msg);
+                continue;
+            }
+            DeviceMsg::Effect(_) | DeviceMsg::Forget | DeviceMsg::Adopt(_) => frame = None,
+            _ => {}
+        }
+        batch.push(msg);
+    }
+    batch.extend(frame);
+    batch
 }
 
 fn handle_msg(ctx: &DeviceCtx, conn: &mut Option<Connection>, prober: &mut Prober, msg: DeviceMsg) {
@@ -376,7 +388,15 @@ fn handle_msg(ctx: &DeviceCtx, conn: &mut Option<Connection>, prober: &mut Probe
             }
         }
         DeviceMsg::Forget => {
-            ctx.store.clear_device_identity();
+            prober.inflight = None;
+            if let Err(e) = ctx.store.clear_device_identity() {
+                let _ = ctx.bus.send(Event::new(
+                    "device",
+                    "forget_failed",
+                    serde_json::json!({"message":e.to_string()}),
+                ));
+                return;
+            }
             disconnect(ctx, conn, "device forgotten");
         }
     }
@@ -419,7 +439,7 @@ fn write_line(_ctx: &DeviceCtx, conn: &mut Option<Connection>, line: &str) {
 /// hard I/O error (i.e. the port is gone).
 fn pump_reads(ctx: &DeviceCtx, c: &mut Connection) -> bool {
     let mut buf = [0u8; 256];
-    loop {
+    for _ in 0..16 {
         match c.port.read(&mut buf) {
             Ok(0) => return true,
             Ok(n) => {
@@ -439,6 +459,7 @@ fn pump_reads(ctx: &DeviceCtx, c: &mut Connection) -> bool {
             Err(_) => return false,
         }
     }
+    true
 }
 
 fn handle_device_line(ctx: &DeviceCtx, c: &mut Connection, line: &str) {
@@ -505,9 +526,17 @@ fn list_candidates() -> Vec<PortCandidate> {
         .collect()
 }
 
-fn try_discover(ctx: &DeviceCtx, probes: &mut ProbeState, prober: &mut Prober) {
+fn try_discover(ctx: &DeviceCtx, probes: &mut ProbeState, prober: &mut Prober, disconnected: bool) {
     let candidates = list_candidates();
-    *ctx.candidates.lock().unwrap() = candidates.clone();
+    let mut previous = ctx.candidates.lock().unwrap();
+    if *previous != candidates {
+        previous.clone_from(&candidates);
+        let _ = ctx.app.emit("device:candidates", &candidates);
+    }
+    drop(previous);
+    if !disconnected || prober.inflight.is_some() {
+        return;
+    }
     // A port that vanished gets a fresh chance to log/count/probe when it
     // returns (deliberately not `touched` — that is once per app run).
     probes
@@ -527,28 +556,23 @@ fn try_discover(ctx: &DeviceCtx, probes: &mut ProbeState, prober: &mut Prober) {
         return;
     }
 
-    let stored_serial = ctx.store.device_serial_number();
-    let pick = match &stored_serial {
-        // Known device: only ever auto-connect to the matching serial number.
-        Some(serial) => candidates
-            .iter()
-            .find(|c| c.serial_number.as_deref() == Some(serial.as_str())),
-        // First-time setup: adopt a lone candidate; with several, let the
-        // user choose in the UI (device:candidates event).
-        None => {
-            if candidates.len() == 1 {
-                candidates.first()
-            } else {
-                let _ = ctx.app.emit("device:candidates", &candidates);
-                None
-            }
-        }
-    };
-
-    if let Some(candidate) = pick {
+    if let Some(candidate) = auto_candidate(&ctx.store, &candidates) {
         if !prober.wedged(&candidate.port) {
             prober.start(&candidate.port, false);
         }
+    }
+}
+
+fn auto_candidate<'a>(store: &Store, candidates: &'a [PortCandidate]) -> Option<&'a PortCandidate> {
+    if store.setting("manual_device_selection").as_deref() == Some("true") {
+        return None;
+    }
+    match store.device_serial_number() {
+        Some(serial) => candidates
+            .iter()
+            .find(|c| c.serial_number.as_deref() == Some(&serial)),
+        None if candidates.len() == 1 => candidates.first(),
+        None => None,
     }
 }
 
@@ -565,10 +589,13 @@ fn handle_probe_result(
             prober.inflight = None;
             user
         }
-        // A previously abandoned worker finally reported: its port isn't
-        // wedged (anymore), and a late success is still a perfectly good
-        // connection — adopt it below if we're not already connected.
-        _ => false,
+        // Never let a stale result override Forget or a newer selection.
+        _ => {
+            if let Some(pair) = res.outcome {
+                std::thread::spawn(move || drop(pair));
+            }
+            return;
+        }
     };
     prober.wedged_until.remove(&res.port);
     probes.wedge_logged.remove(&res.port);
@@ -606,7 +633,17 @@ fn handle_probe_result(
             // 1200bps "touch" — the board reboots and re-enumerates with
             // working CDC. Once per port per run keeps this from
             // harassing a device that's simply not ours.
-            if *count >= 3 && probes.touched.insert(res.port.clone()) {
+            // Never reset a different Arduino just because it shares a vendor ID.
+            if *count >= 3
+                && !probes.touched.contains(&res.port)
+                && list_candidates().iter().any(|c| {
+                    c.port == res.port
+                        && ctx
+                            .store
+                            .matches_device(c.serial_number.as_deref(), &c.port)
+                })
+            {
+                probes.touched.insert(res.port.clone());
                 let _ = ctx.bus.send(Event::new(
                     "device",
                     "usb_reset",
@@ -660,9 +697,13 @@ fn probe(port_name: &str) -> Option<(Connection, serde_json::Value)> {
         match port.read(&mut buf) {
             Ok(n) if n > 0 => {
                 acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                for line in acc.split('\n') {
+                if acc.len() > 4096 {
+                    return None;
+                }
+                while let Some(end) = acc.find('\n') {
+                    let line: String = acc.drain(..=end).collect();
                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
-                        if v["evt"] == "pong" {
+                        if valid_pong(&v) {
                             let now = Instant::now();
                             return Some((
                                 Connection {
@@ -685,6 +726,18 @@ fn probe(port_name: &str) -> Option<(Connection, serde_json::Value)> {
         }
     }
     None
+}
+
+fn valid_pong(v: &serde_json::Value) -> bool {
+    v["evt"] == "pong"
+        && v["fw"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 64 && !s.chars().any(char::is_control))
+        && v["leds"]
+            .as_u64()
+            .is_some_and(|n| (1..=u32::MAX as u64).contains(&n))
+        && v.get("proto")
+            .is_none_or(|p| p.as_u64().is_some_and(|n| (1..=255).contains(&n)))
 }
 
 fn adopt(
@@ -722,7 +775,7 @@ fn adopt(
     // A new epoch makes the animation engine re-send effect + brightness.
     ctx.engine
         .connection_epoch
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
 
     emit_status(ctx);
     let _ = ctx.bus.send(Event::new(
@@ -745,10 +798,7 @@ fn disconnect(ctx: &DeviceCtx, conn: &mut Option<Connection>, reason: &str) {
     std::thread::spawn(move || drop(c));
     {
         let mut status = ctx.status.lock().unwrap();
-        status.connected = false;
-        status.port = None;
-        status.fw_version = None;
-        status.protocol_version = None;
+        *status = DeviceStatus::default();
     }
     emit_status(ctx);
     let _ = ctx.bus.send(Event::new(
@@ -761,4 +811,50 @@ fn disconnect(ctx: &DeviceCtx, conn: &mut Option<Connection>, reason: &str) {
 fn emit_status(ctx: &DeviceCtx) {
     let status = ctx.status.lock().unwrap().clone();
     let _ = ctx.app.emit("device:status", &status);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn forgotten_device_waits_for_explicit_selection() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let ports = [PortCandidate {
+            port: "usb1".into(),
+            serial_number: Some("a".into()),
+            product: None,
+        }];
+        assert!(auto_candidate(&store, &ports).is_some());
+        store.save_device_identity(Some("a"), "usb1", 33, "1");
+        assert!(store.matches_device(Some("a"), "usb2"));
+        assert!(!store.matches_device(Some("b"), "usb1"));
+        store.clear_device_identity().unwrap();
+        assert!(auto_candidate(&store, &ports).is_none());
+        assert!(store.known_devices().is_empty());
+        store.save_device_identity(Some("a"), "usb2", 33, "1");
+        assert!(auto_candidate(&store, &ports).is_some());
+    }
+
+    #[test]
+    fn a_queued_frame_cannot_replace_a_new_native_effect() {
+        let frame = || DeviceMsg::Frame("abc".into());
+        let batch = coalesce([frame(), DeviceMsg::Effect(AnimSpec::off())].into_iter());
+        assert!(matches!(&batch[..], [DeviceMsg::Effect(_)]));
+        let batch = coalesce([frame(), frame(), DeviceMsg::Brightness(5)].into_iter());
+        assert!(matches!(
+            &batch[..],
+            [DeviceMsg::Brightness(5), DeviceMsg::Frame(_)]
+        ));
+    }
+
+    #[test]
+    fn requires_device_identity_and_supports_legacy_firmware() {
+        assert!(!valid_pong(&serde_json::json!({"evt":"pong"})));
+        assert!(valid_pong(
+            &serde_json::json!({"evt":"pong","fw":"0.1","leds":33})
+        ));
+        assert!(!valid_pong(
+            &serde_json::json!({"evt":"pong","fw":"0.1","leds":33,"proto":-2})
+        ));
+    }
 }
