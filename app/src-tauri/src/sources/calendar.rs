@@ -155,7 +155,12 @@ struct CalEventDraft {
     uid: String,
     skip: bool,
     rrule: Option<String>,
+    recurrence_id: Option<Timestamp>,
     excluded: HashSet<Timestamp>,
+}
+
+fn occurrence_uid(uid: &str, original_start: Timestamp) -> String {
+    format!("{uid}@{}", original_start.as_second())
 }
 
 /// Minimal RFC 5545 parse: unfold continuation lines, walk VEVENT blocks,
@@ -177,12 +182,20 @@ fn parse_ics(body: &str, now: Timestamp) -> Vec<CalEvent> {
     }
 
     let mut events = Vec::new();
+    let mut recurring = Vec::new();
+    let mut replaced = HashSet::new();
     let mut cur: Option<CalEventDraft> = None;
     for line in &lines {
         match line.as_str() {
             "BEGIN:VEVENT" => cur = Some(CalEventDraft::default()),
             "END:VEVENT" => {
-                if let Some(draft) = cur.take() {
+                if let Some(mut draft) = cur.take() {
+                    // A detached cancellation can omit both DTSTART and DTEND.
+                    // It replaces the original slot even when it follows the series.
+                    if let Some(original) = draft.recurrence_id {
+                        draft.uid = occurrence_uid(&draft.uid, original);
+                        replaced.insert(draft.uid.clone());
+                    }
                     if let (Some(start), Some(end), false) = (draft.start, draft.end, draft.skip) {
                         if end <= start {
                             continue;
@@ -194,7 +207,7 @@ fn parse_ics(body: &str, now: Timestamp) -> Vec<CalEvent> {
                             end: end.timestamp(),
                         };
                         if let Some(rule) = draft.rrule {
-                            events.extend(
+                            recurring.extend(
                                 expand_recurrence(event, &start, &rule, now)
                                     .into_iter()
                                     .filter(|ev| !draft.excluded.contains(&ev.start)),
@@ -220,6 +233,9 @@ fn parse_ics(body: &str, now: Timestamp) -> Vec<CalEvent> {
                     "TRANSP" if value == "TRANSPARENT" => state.skip = true,
                     "STATUS" if value == "CANCELLED" => state.skip = true,
                     "RRULE" => state.rrule = Some(value.to_string()),
+                    "RECURRENCE-ID" => {
+                        state.recurrence_id = parse_dt(name_params, value).map(|dt| dt.timestamp());
+                    }
                     "EXDATE" => {
                         for date in value.split(',') {
                             if let Some(exclusion) = parse_dt(name_params, date) {
@@ -235,6 +251,11 @@ fn parse_ics(body: &str, now: Timestamp) -> Vec<CalEvent> {
             }
         }
     }
+    events.extend(
+        recurring
+            .into_iter()
+            .filter(|ev| !replaced.contains(&ev.uid)),
+    );
     events
 }
 
@@ -299,7 +320,7 @@ fn expand_recurrence(
         };
         if end > now {
             out.push(CalEvent {
-                uid: format!("{}@{}", event.uid, start.as_second()),
+                uid: occurrence_uid(&event.uid, start),
                 summary: event.summary.clone(),
                 start,
                 end,
@@ -361,6 +382,21 @@ mod tests {
         ] {
             assert!(events(extra).is_empty(), "{extra}");
         }
+    }
+
+    #[test]
+    fn detached_exceptions_replace_the_original_occurrence_in_either_order() {
+        let now = "2026-10-03T22:30:00Z".parse().unwrap();
+        let series = "BEGIN:VEVENT\nUID:daily\nDTSTART;TZID=Australia/Sydney:20261003T090000\nDTEND;TZID=Australia/Sydney:20261003T100000\nRRULE:FREQ=DAILY\nEND:VEVENT";
+        let exception = "BEGIN:VEVENT\nUID:daily\nRECURRENCE-ID:20261003T220000Z";
+        let cancelled = format!("{exception}\nSTATUS:CANCELLED\nEND:VEVENT");
+        assert!(parse_ics(&format!("{series}\n{cancelled}"), now).is_empty());
+        let moved = format!("{exception}\nDTSTART:20261003T223500Z\nDTEND:20261003T233500Z\nSUMMARY:Moved\nEND:VEVENT");
+        let events = parse_ics(&format!("{moved}\n{series}"), now);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].summary, "Moved");
+        let another = series.replace("UID:daily", "UID:other");
+        assert_eq!(parse_ics(&format!("{cancelled}\n{another}"), now).len(), 1);
     }
 
     #[test]
