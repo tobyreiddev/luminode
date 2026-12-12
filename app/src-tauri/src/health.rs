@@ -16,6 +16,12 @@ pub struct IntegrationHealth {
 pub struct HealthRegistry(Arc<Mutex<HashMap<String, IntegrationHealth>>>);
 
 impl HealthRegistry {
+    pub fn clear(&self, source: &str) {
+        if let Ok(mut map) = self.0.lock() {
+            map.remove(source);
+        }
+    }
+
     pub fn success(&self, source: &str) {
         let now = crate::events::now_ms();
         self.update(source, "healthy", None, now, Some(now));

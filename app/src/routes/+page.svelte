@@ -147,22 +147,21 @@
     { id: "settings", label: "Settings" },
   ];
 
-  async function saveSecret(name: string, value: string) {
+  async function saveSecret(name: "slack_token" | "calendar_ics_url", value: string) {
+    const secret = value.trim();
     try {
-      await invoke("set_secret", { name, value: value.trim() });
-    } catch (e) {
-      reportError(e);
-      return;
-    }
-    if (name === "slack_token") {
-      slackSet = await invoke("has_secret", { name });
-      slackInput = "";
-    } else if (name === "calendar_ics_url") {
-      calendarSet = await invoke("has_secret", { name });
-      calendarInput = "";
-    }
-    notify(value.trim() ? "Integration secret saved" : "Integration disconnected");
-    integrationHealth = await invoke("integration_health");
+      if (!secret && !await confirm("Disconnect this integration and delete its saved credential?")) return;
+      await invoke("set_secret", { name, value: secret });
+      if (name === "slack_token") {
+        slackSet = !!secret;
+        slackInput = "";
+      } else {
+        calendarSet = !!secret;
+        calendarInput = "";
+      }
+      notify(secret ? "Integration secret saved" : "Integration disconnected");
+      integrationHealth = await invoke("integration_health");
+    } catch (e) { reportError(e); }
   }
 
   function manualSpec(): AnimSpec {
@@ -723,8 +722,8 @@
         await loadIdle();
         events = await invoke("recent_events", { limit: 50 });
         active = await invoke("get_active");
-        slackSet = await invoke("has_secret", { name: "slack_token" });
-        calendarSet = await invoke("has_secret", { name: "calendar_ics_url" });
+        slackSet = await invoke<boolean>("has_secret", { name: "slack_token" }).catch((e) => { reportError(e); return false; });
+        calendarSet = await invoke<boolean>("has_secret", { name: "calendar_ics_url" }).catch((e) => { reportError(e); return false; });
         integrationHealth = await invoke("integration_health");
         integrationCatalog = await invoke("integration_catalog");
         hookStatuses = await invoke("hook_status");
@@ -1200,8 +1199,22 @@
               </article>
             {/each}
           </div>
-          <label class="field"><span class="label">Slack {slackSet ? "✓" : ""}</span><div class="row"><input type="password" placeholder={slackSet ? "token saved — paste to replace" : "xoxp- user token"} bind:value={slackInput} /><button onclick={() => saveSecret("slack_token", slackInput)}>Save</button></div></label>
-          <label class="field"><span class="label">Calendar {calendarSet ? "✓" : ""}</span><div class="row"><input type="password" placeholder={calendarSet ? "URL saved — paste to replace" : "secret iCal (.ics) URL"} bind:value={calendarInput} /><button onclick={() => saveSecret("calendar_ics_url", calendarInput)}>Save</button></div></label>
+          <div class="field">
+            <label class="label" for="slack-secret">Slack {slackSet ? "✓" : ""}</label>
+            <div class="row">
+              <input id="slack-secret" type="password" autocomplete="off" placeholder={slackSet ? "Saved — paste to replace" : "xoxp- user token"} bind:value={slackInput} />
+              <button disabled={!slackInput.trim()} onclick={() => saveSecret("slack_token", slackInput)}>Save</button>
+              {#if slackSet}<button class="link danger" onclick={() => saveSecret("slack_token", "")}>Disconnect</button>{/if}
+            </div>
+          </div>
+          <div class="field">
+            <label class="label" for="calendar-secret">Calendar {calendarSet ? "✓" : ""}</label>
+            <div class="row">
+              <input id="calendar-secret" type="password" autocomplete="off" placeholder={calendarSet ? "Saved — paste to replace" : "Secret HTTPS iCal URL"} bind:value={calendarInput} />
+              <button disabled={!calendarInput.trim()} onclick={() => saveSecret("calendar_ics_url", calendarInput)}>Save</button>
+              {#if calendarSet}<button class="link danger" onclick={() => saveSecret("calendar_ics_url", "")}>Disconnect</button>{/if}
+            </div>
+          </div>
           <details><summary>Available event sources</summary><div class="catalog-grid">{#each integrationCatalog as item (item.source)}<article><strong>{item.name}</strong><small class="dim">{item.source} · {item.setup}</small><small class="dim">{item.events.join(", ")}</small></article>{/each}</div></details>
         </div>
 

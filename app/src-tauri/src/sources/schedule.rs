@@ -71,5 +71,5 @@ pub fn spawn(store: Store, bus: Bus, engine: Arc<TriggerEngine>) {
 }
 
 fn current_minute() -> String {
-    chrono::Local::now().format("%H:%M").to_string()
+    jiff::ZonedDateTime::now().strftime("%H:%M").to_string()
 }

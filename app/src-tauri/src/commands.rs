@@ -852,13 +852,25 @@ pub fn undo_import(state: State<AppState>) -> Result<(), String> {
 /// Store (or, with an empty value, delete) an integration secret in the OS
 /// keychain. Known names: "slack_token", "calendar_ics_url".
 #[tauri::command]
-pub fn set_secret(name: String, value: String) -> Result<(), String> {
-    crate::secrets::set(&name, &value)
+pub fn set_secret(state: State<AppState>, name: String, value: String) -> Result<(), String> {
+    crate::secrets::set(&name, &value)?;
+    // Finish any event already being processed and clear the previous
+    // account before the next poll can start, even if that poll fails.
+    let (source, changes) = match name.as_str() {
+        "slack_token" => ("slack", &crate::secrets::SLACK_CHANGED),
+        "calendar_ics_url" => ("calendar", &crate::secrets::CALENDAR_CHANGED),
+        _ => return Ok(()),
+    };
+    changes.send_modify(|_| {
+        state.health.clear(source);
+        state.triggers.clear_source(source);
+    });
+    Ok(())
 }
 
 #[tauri::command]
-pub fn has_secret(name: String) -> bool {
-    crate::secrets::get(&name).is_some()
+pub fn has_secret(name: String) -> Result<bool, String> {
+    crate::secrets::get(&name).map(|v| v.is_some())
 }
 
 #[tauri::command]
