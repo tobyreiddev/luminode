@@ -437,7 +437,7 @@ fn quiet_hours_active(store: &Store) -> bool {
         .setting("quiet_start")
         .unwrap_or_else(|| "22:00".into());
     let end = store.setting("quiet_end").unwrap_or_else(|| "07:00".into());
-    let now = chrono::Local::now().format("%H:%M").to_string();
+    let now = jiff::ZonedDateTime::now().strftime("%H:%M").to_string();
     if start <= end {
         now >= start && now < end
     } else {

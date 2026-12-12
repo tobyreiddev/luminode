@@ -97,8 +97,8 @@ User token (scopes `users.profile:read`, `users:read`) in the keychain as
 ICS URL in the keychain as `calendar_ics_url`. Polls every 2 min, emits
 `calendar/meeting_soon {summary, minutes_until}`,
 `calendar/meeting_started {summary}`, `calendar/meeting_ended`. Skips
-all-day/free/cancelled events; recurring (RRULE) events are not expanded —
-the honest v1 limitation, see README.
+all-day, free and cancelled events. Supports simple daily and weekly recurrences,
+IANA time zones and EXDATE exclusions. See README for limitations.
 
 ### `claude` — Claude Code bridge (via the lightctl socket)
 

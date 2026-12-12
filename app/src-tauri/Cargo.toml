@@ -37,13 +37,17 @@ tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt", "ma
 # Slack + calendar polling. rustls so there's no OpenSSL system dependency.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 # OS keychain for integration secrets (secrets policy: never SQLite/JSON).
-keyring = "4"
+keyring-core = "1"
 # Codex hooks live in ~/.codex/config.toml; toml_edit rewrites just the table
 # we touch and leaves the rest of the file (comments included) byte-identical.
 toml_edit = "0.25"
 # ICS timestamp parsing for the calendar source.
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
+jiff = "1"
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+dbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
 # CFString/CFRunLoop wrappers for the screen-lock notification observer.
 core-foundation = "0.10"

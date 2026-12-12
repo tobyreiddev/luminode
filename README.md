@@ -367,9 +367,8 @@ uninstall.
 
 Polls every 30 s and emits transitions only: `slack/status_set
 {text, emoji}`, `slack/status_cleared`, `slack/presence_active`,
-`slack/presence_away`. Add triggers for them in the UI. Caveat: triggers
-match source+type, not payload contents, so `status_set` fires for _any_
-status — payload matching is a known gap (see roadmap).
+`slack/presence_away`. Add triggers for them in the UI. To match one status, set
+the rule's payload path to `emoji` and enter the expected emoji code.
 
 ### Calendar (manual setup required — no OAuth!)
 
@@ -387,12 +386,11 @@ read access to your whole calendar, treat it as a secret). Polls every
 `calendar/meeting_started {summary}`, `calendar/meeting_ended`. Seeded
 trigger: meeting → Meeting Red until it ends.
 
-**Limitations:** recurring events (RRULE) are **not expanded** — the feed
-ships the rule, not instances, and expanding RFC 5545 correctly is its own
-project. Recurring meetings are ignored for now (implementation path: the
-`rrule` crate in `sources/calendar.rs::parse_ics`). All-day, "free", and
-cancelled events are skipped on purpose. `TZID` times are read in the
-Mac's local timezone — correct whenever calendar TZ = machine TZ.
+Use HTTPS. Luminode reads UTC, IANA time zones and local floating times.
+Simple daily and weekly recurrences support intervals, count or end dates,
+and excluded dates. Complex recurrence selectors such as BYDAY, extra
+RDATE occurrences, unknown time zones, all-day, free and cancelled events
+are skipped.
 
 ### Mic/camera call detection (no setup)
 
@@ -432,10 +430,6 @@ Explicit instructions for the remaining catalog; each is a module in
   (`sources/screenlock.rs`): Windows `WTSRegisterSessionNotification`
   (WM_WTSSESSION_CHANGE → lock/unlock), Linux logind DBus
   `org.freedesktop.login1.Session` `Lock`/`Unlock` signals via `zbus`.
-- **Payload matching in triggers** — the known gap above: add an optional
-  `payload_match` JSON column to `triggers`, compare subset-equality in
-  `TriggerEngine::on_event`, expose a field in the trigger editor. Then
-  "status_emoji == :spiral_calendar_pad: → Meeting Red" becomes possible.
 - **Tray icon artwork** — replace the generated placeholder set under
   `app/src-tauri/icons/` (`npx @tauri-apps/cli icon path/to/1024.png`
   regenerates every size from one master).
@@ -481,9 +475,8 @@ Decisions made during initial implementation, 2026-07-11:
   bus events (`claude/*`). No Claude-specific code in the app core; the
   socket protocol grew an optional `source` field so bridge events aren't
   conflated with terminal ones.
-- **Calendar via secret ICS URL, not OAuth** — one pasted URL replaces a
-  Google Cloud project, consent screen, and token refresh. The cost
-  (recurring events unexpanded, see Integrations) is a fair v1 trade.
+- **Calendar via secret ICS URL** — a pasted URL replaces a Google Cloud
+  project, consent screen and token refresh. See Integrations for supported recurrence rules.
 - **Threads**: device manager and animation engine are dedicated OS threads
   (serial I/O is blocking; the render tick wants steady timing); event
   sources and the bus subscriber run on tokio via `tauri::async_runtime`.

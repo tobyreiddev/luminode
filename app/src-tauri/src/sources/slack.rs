@@ -29,16 +29,48 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
         let mut last_status: Option<(String, String)> = None;
         let mut last_presence: Option<String> = None;
         let mut interval = tokio::time::interval(Duration::from_secs(30));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
-            let Some(token) = secrets::get("slack_token") else {
-                health.idle("slack", "Add a Slack token to connect");
-                continue;
+            tokio::select! {
+                _ = interval.tick() => (),
+                _ = secrets::SLACK_CHANGED.notified() => interval.reset(),
+            }
+            let token = match secrets::get("slack_token") {
+                Ok(Some(token)) => token,
+                Err(message) => {
+                    health.failure("slack", message);
+                    continue;
+                }
+                Ok(None) => {
+                    if last_status
+                        .take()
+                        .is_some_and(|(text, emoji)| !text.is_empty() || !emoji.is_empty())
+                    {
+                        let _ = bus.send(Event::new(
+                            "slack",
+                            "status_cleared",
+                            serde_json::Value::Null,
+                        ));
+                    }
+                    last_presence = None;
+                    health.idle("slack", "Add a Slack token to connect");
+                    continue;
+                }
             };
 
-            let profile_result = api(&client, &token, "users.profile.get").await;
-            if let Some(v) = profile_result {
+            let (profile_result, presence_result) = tokio::join!(
+                api(&client, &token, "users.profile.get"),
+                api(&client, &token, "users.getPresence")
+            );
+            if profile_result.is_some() && presence_result.is_some() {
                 health.success("slack");
+            } else {
+                health.failure(
+                    "slack",
+                    "Slack request failed. Check your token and profile and presence permissions.",
+                );
+            }
+            if let Some(v) = profile_result {
                 let profile = v.get("profile").cloned().unwrap_or_default();
                 let text = str_field(&profile, "status_text");
                 let emoji = str_field(&profile, "status_emoji");
@@ -59,11 +91,9 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
                     }
                     last_status = Some(current);
                 }
-            } else {
-                health.failure("slack", "Slack API request failed");
             }
 
-            if let Some(v) = api(&client, &token, "users.getPresence").await {
+            if let Some(v) = presence_result {
                 let presence = str_field(&v, "presence"); // "active" | "away"
                 if !presence.is_empty() && last_presence.as_deref() != Some(&presence) {
                     let _ = bus.send(Event::new(
@@ -100,13 +130,7 @@ async fn api(client: &reqwest::Client, token: &str, method: &str) -> Option<serd
         .ok()?
         .error_for_status()
         .ok()?;
-    if response.content_length().is_some_and(|n| n > 1_048_576) {
-        return None;
-    }
-    let bytes = response.bytes().await.ok()?;
-    if bytes.len() > 1_048_576 {
-        return None;
-    }
+    let bytes = super::read_body(response, 1_048_576).await?;
     let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     v.get("ok")?.as_bool()?.then_some(v)
 }

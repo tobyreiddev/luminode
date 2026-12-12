@@ -24,3 +24,51 @@ pub mod lightctl;
 pub mod schedule;
 pub mod screenlock;
 pub mod slack;
+
+// Check every chunk as well as Content-Length, which can be missing.
+async fn read_body(mut response: reqwest::Response, max: usize) -> Option<Vec<u8>> {
+    if !response.status().is_success() || response.content_length().is_some_and(|n| n > max as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if chunk.len() > max - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn enforces_body_limit_without_content_length() {
+        for (limit, expected) in [(5, None), (6, Some(b"abcdef".to_vec()))] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n").await.unwrap();
+            });
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(3))
+                .build()
+                .unwrap();
+            assert_eq!(
+                read_body(client.get(&url).send().await.unwrap(), limit).await,
+                expected
+            );
+            server.await.unwrap();
+        }
+    }
+}

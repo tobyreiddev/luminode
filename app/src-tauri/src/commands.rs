@@ -919,12 +919,18 @@ pub fn undo_import(state: State<AppState>) -> Result<(), String> {
 /// keychain. Known names: "slack_token", "calendar_ics_url".
 #[tauri::command]
 pub fn set_secret(name: String, value: String) -> Result<(), String> {
-    crate::secrets::set(&name, &value)
+    crate::secrets::set(&name, &value)?;
+    match name.as_str() {
+        "slack_token" => crate::secrets::SLACK_CHANGED.notify_one(),
+        "calendar_ics_url" => crate::secrets::CALENDAR_CHANGED.notify_one(),
+        _ => {}
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn has_secret(name: String) -> bool {
-    crate::secrets::get(&name).is_some()
+pub fn has_secret(name: String) -> Result<bool, String> {
+    crate::secrets::get(&name).map(|v| v.is_some())
 }
 
 #[tauri::command]
