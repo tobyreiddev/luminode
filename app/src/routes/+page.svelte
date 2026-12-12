@@ -92,7 +92,9 @@
   let triggers = $state<Trigger[]>([]);
   let profiles = $state<string[]>(["Default"]);
   let activeProfile = $state("Default");
-  let quiet = $state({ enabled: false, start: "22:00", end: "07:00" });
+  const DEFAULT_QUIET_TIMES = { start: "22:00", end: "07:00" };
+  let quiet = $state({ enabled: false, ...DEFAULT_QUIET_TIMES });
+  let quietDraft = $state({ ...DEFAULT_QUIET_TIMES });
   let conditionValue = $state("");
   let schedules = $state<Schedule[]>([]);
   // Animation id, or "claude_usage" for the live session/weekly gauge.
@@ -416,15 +418,20 @@
     }
   }
 
-  async function saveQuietHours(enabled = quiet.enabled) {
+  function loadQuietHours(saved: typeof quiet) {
+    // Older clients could save equal times while disabling quiet hours.
+    const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+    const valid = clock.test(saved.start) && clock.test(saved.end) && saved.start !== saved.end;
+    quiet = valid ? saved : { ...DEFAULT_QUIET_TIMES, enabled: saved.enabled };
+    quietDraft = { start: quiet.start, end: quiet.end };
+  }
+
+  async function saveQuietHours(next: typeof quiet) {
     try {
-      await invoke("set_quiet_hours", { ...quiet, enabled });
-      quiet.enabled = enabled;
+      await invoke("set_quiet_hours", next);
+      loadQuietHours(next);
       notify("Quiet hours saved");
-    } catch (e) {
-      reportError(e);
-      await invoke<typeof quiet>("get_quiet_hours").then((saved) => (quiet = saved)).catch(reportError);
-    }
+    } catch (e) { reportError(e); }
   }
 
   // -- triggers --
@@ -764,7 +771,10 @@
       listen<string>("engine:frame", (e) => (frame = e.payload)),
       listen<ActiveState>("engine:active", (e) => (active = e.payload)),
       listen<BusEvent>("bus:event", (e) => {
-        events = [e.payload, ...events].slice(0, 100);
+        // History may already contain this row if its IPC reply arrived first.
+        if (e.payload.logId == null || !events.some((ev) => ev.logId === e.payload.logId)) {
+          events = [e.payload, ...events].slice(0, 100);
+        }
         if (e.payload.source === "device" && e.payload.type === "forget_failed") reportError("Could not forget the device");
         if (e.payload.source === "time" && e.payload.type === "idle_changed") loadIdle().catch(reportError);
         if (e.payload.source === "time" && e.payload.type === "idle_failed") reportError("Could not set scheduled animation");
@@ -791,12 +801,12 @@
       invoke<PortCandidate[]>("list_candidates").then((v) => (candidates = v)),
       reloadCollections(),
       invoke<string>("get_active_profile").then((v) => (activeProfile = v)),
-      invoke<typeof quiet>("get_quiet_hours").then((v) => (quiet = v)),
+      invoke<typeof quiet>("get_quiet_hours").then(loadQuietHours),
       loadSettings(),
-      invoke<BusEvent[]>("recent_events", { limit: 50 }).then((history) => {
-        // The live listener may already have received part of this history.
-        const firstLive = events.at(-1);
-        events = [...events, ...history.filter((ev) => !firstLive || ev.ts < firstLive.ts)].slice(0, 100);
+      // Subscribe before taking the snapshot. Distinct rows can share a timestamp.
+      Promise.all(unlisteners).then(() => invoke<BusEvent[]>("recent_events", { limit: 50 })).then((history) => {
+        const liveIds = new Set(events.map((ev) => ev.logId));
+        events = [...events, ...history.filter((ev) => ev.logId == null || !liveIds.has(ev.logId))].slice(0, 100);
       }),
       invoke<ActiveState>("get_active").then((v) => (active = v)),
       invoke<boolean>("has_secret", { name: "slack_token" }).then((v) => (slackSet = v)),
@@ -1038,10 +1048,10 @@
             <label class="field"><span class="label">Brightness</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={form.levelPct} style="--fill:{pct(form.levelPct, 100)}%" /><span class="value">{Math.round(form.levelPct)}%</span></label>
           {/if}
           {#if form.effect === "progress" || form.effect === "dual_progress"}
-            <label class="field"><span class="label">{form.effect === "dual_progress" ? "Left %" : "Fill %"}</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={form.progressPct} style="--fill:{form.progressPct}%" /><span class="value">{Math.round(form.progressPct)}%</span></label>
+            <label class="field"><span class="label">{form.effect === "dual_progress" ? "Left %" : "Fill %"}</span><input class="slider" type="range" min="0" max="100" step="1" value={form.progressPct ?? 0} oninput={(e) => (form.progressPct = e.currentTarget.valueAsNumber)} style="--fill:{form.progressPct ?? 0}%" /><span class="value">{form.progressPct == null ? "Unset" : `${Math.round(form.progressPct)}%`}</span></label>
           {/if}
           {#if form.effect === "dual_progress"}
-            <label class="field"><span class="label">Right %</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={form.progress2Pct} style="--fill:{form.progress2Pct}%" /><span class="value">{Math.round(form.progress2Pct)}%</span></label>
+            <label class="field"><span class="label">Right %</span><input class="slider" type="range" min="0" max="100" step="1" value={form.progress2Pct ?? 0} oninput={(e) => (form.progress2Pct = e.currentTarget.valueAsNumber)} style="--fill:{form.progress2Pct ?? 0}%" /><span class="value">{form.progress2Pct == null ? "Unset" : `${Math.round(form.progress2Pct)}%`}</span></label>
           {/if}
         {/snippet}
 
@@ -1217,13 +1227,13 @@
         <div class="card">
           <div class="setting-row">
             <div><div class="setting-name">Quiet hours</div><div class="setting-desc dim">Pause automatic lighting during these local hours. Manual controls stay available.</div></div>
-            <Toggle checked={quiet.enabled} onchange={() => saveQuietHours(!quiet.enabled)} label="Quiet hours" />
+            <Toggle checked={quiet.enabled} onchange={() => saveQuietHours({ ...quiet, enabled: !quiet.enabled })} label="Quiet hours" />
           </div>
           {#if quiet.enabled}
             <div class="row wrap">
-              <label class="field">From<input type="time" bind:value={quiet.start} /></label>
-              <label class="field">Until<input type="time" bind:value={quiet.end} /></label>
-              <button disabled={!quiet.start || !quiet.end || quiet.start === quiet.end} onclick={() => saveQuietHours()}>Save times</button>
+              <label class="field">From<input type="time" bind:value={quietDraft.start} /></label>
+              <label class="field">Until<input type="time" bind:value={quietDraft.end} /></label>
+              <button disabled={!quietDraft.start || !quietDraft.end || quietDraft.start === quietDraft.end} onclick={() => saveQuietHours({ ...quietDraft, enabled: true })}>Save times</button>
             </div>
           {/if}
         </div>

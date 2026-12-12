@@ -70,6 +70,7 @@ export interface Trigger {
 }
 
 export interface BusEvent {
+  logId: number | null;
   source: string;
   type: string;
   payload: unknown;

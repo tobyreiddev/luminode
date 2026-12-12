@@ -7,7 +7,8 @@
 //! Set from the UI's Integrations panel via the `set_secret` command.
 
 use keyring_core::{Entry, Error};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use tokio::sync::watch;
 
 #[cfg(target_os = "macos")]
 use apple_native_keyring_store::keychain::Store;
@@ -21,9 +22,9 @@ fn entry(name: &str) -> keyring_core::Result<Entry> {
     Entry::new_in_store(&store, SERVICE, name)
 }
 
-// Wake the relevant poller after a write, including a disconnect.
-pub static SLACK_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-pub static CALENDAR_CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+// Only the watch version matters. Keep credentials out of both channels.
+pub static SLACK_CHANGED: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+pub static CALENDAR_CHANGED: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
 
 const SERVICE: &str = "com.luminode.app";
 const ALLOWED_NAMES: &[&str] = &["slack_token", "calendar_ics_url"];

@@ -143,11 +143,11 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     loop {
                         match rx.recv().await {
-                            Ok(ev) => {
-                                store.log_event(&ev);
+                            Ok(ev) => ev.if_current(|mut ev| {
+                                ev.log_id = store.log_event(&ev);
                                 let _ = handle.emit("bus:event", &ev);
                                 triggers.on_event(&ev);
-                            }
+                            }),
                             // Lagged: we missed events; keep going.
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
