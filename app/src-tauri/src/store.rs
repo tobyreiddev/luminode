@@ -1168,6 +1168,7 @@ impl Store {
         stmt.query_map(params![limit], |row| {
             let payload: Option<String> = row.get(3)?;
             Ok(Event {
+                poll_version: None,
                 ts: row.get(0)?,
                 source: row.get(1)?,
                 event_type: row.get(2)?,

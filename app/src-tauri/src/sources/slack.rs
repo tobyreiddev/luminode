@@ -28,17 +28,16 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
         // None = never observed; used to emit initial state exactly once.
         let mut last_status: Option<(String, String)> = None;
         let mut last_presence: Option<String> = None;
-        let mut interval = tokio::time::interval(Duration::from_secs(30));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut poller = super::Poller::new(&secrets::SLACK_CHANGED, 30);
         loop {
-            tokio::select! {
-                _ = interval.tick() => (),
-                _ = secrets::SLACK_CHANGED.notified() => interval.reset(),
+            if poller.tick().await {
+                last_status = None;
+                last_presence = None;
             }
             let token = match secrets::get("slack_token") {
                 Ok(Some(token)) => token,
                 Err(message) => {
-                    health.failure("slack", message);
+                    poller.update_health(|| health.failure("slack", message));
                     continue;
                 }
                 Ok(None) => {
@@ -46,30 +45,38 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
                         .take()
                         .is_some_and(|(text, emoji)| !text.is_empty() || !emoji.is_empty())
                     {
-                        let _ = bus.send(Event::new(
-                            "slack",
-                            "status_cleared",
-                            serde_json::Value::Null,
-                        ));
+                        poller.send(
+                            &bus,
+                            Event::new("slack", "status_cleared", serde_json::Value::Null),
+                        );
                     }
                     last_presence = None;
-                    health.idle("slack", "Add a Slack token to connect");
+                    poller.update_health(|| health.idle("slack", "Add a Slack token to connect"));
                     continue;
                 }
             };
 
-            let (profile_result, presence_result) = tokio::join!(
-                api(&client, &token, "users.profile.get"),
-                api(&client, &token, "users.getPresence")
-            );
-            if profile_result.is_some() && presence_result.is_some() {
-                health.success("slack");
-            } else {
-                health.failure(
-                    "slack",
-                    "Slack request failed. Check your token and profile and presence permissions.",
-                );
-            }
+            let Some((profile_result, presence_result)) = poller
+                .request(async {
+                    tokio::join!(
+                        api(&client, &token, "users.profile.get"),
+                        api(&client, &token, "users.getPresence")
+                    )
+                })
+                .await
+            else {
+                continue;
+            };
+            poller.update_health(|| {
+                if profile_result.is_some() && presence_result.is_some() {
+                    health.success("slack");
+                } else {
+                    health.failure(
+                        "slack",
+                        "Slack request failed. Check your token and profile and presence permissions.",
+                    );
+                }
+            });
             if let Some(v) = profile_result {
                 let profile = v.get("profile").cloned().unwrap_or_default();
                 let text = str_field(&profile, "status_text");
@@ -77,17 +84,19 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
                 let current = (text.clone(), emoji.clone());
                 if last_status.as_ref() != Some(&current) {
                     if !text.is_empty() || !emoji.is_empty() {
-                        let _ = bus.send(Event::new(
-                            "slack",
-                            "status_set",
-                            serde_json::json!({ "text": text, "emoji": emoji }),
-                        ));
+                        poller.send(
+                            &bus,
+                            Event::new(
+                                "slack",
+                                "status_set",
+                                serde_json::json!({ "text": text, "emoji": emoji }),
+                            ),
+                        );
                     } else if last_status.is_some() {
-                        let _ = bus.send(Event::new(
-                            "slack",
-                            "status_cleared",
-                            serde_json::Value::Null,
-                        ));
+                        poller.send(
+                            &bus,
+                            Event::new("slack", "status_cleared", serde_json::Value::Null),
+                        );
                     }
                     last_status = Some(current);
                 }
@@ -96,15 +105,18 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
             if let Some(v) = presence_result {
                 let presence = str_field(&v, "presence"); // "active" | "away"
                 if !presence.is_empty() && last_presence.as_deref() != Some(&presence) {
-                    let _ = bus.send(Event::new(
-                        "slack",
-                        if presence == "active" {
-                            "presence_active"
-                        } else {
-                            "presence_away"
-                        },
-                        serde_json::Value::Null,
-                    ));
+                    poller.send(
+                        &bus,
+                        Event::new(
+                            "slack",
+                            if presence == "active" {
+                                "presence_active"
+                            } else {
+                                "presence_away"
+                            },
+                            serde_json::Value::Null,
+                        ),
+                    );
                     last_presence = Some(presence);
                 }
             }

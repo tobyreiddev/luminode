@@ -924,13 +924,19 @@ pub fn undo_import(state: State<AppState>) -> Result<(), String> {
 /// Store (or, with an empty value, delete) an integration secret in the OS
 /// keychain. Known names: "slack_token", "calendar_ics_url".
 #[tauri::command]
-pub fn set_secret(name: String, value: String) -> Result<(), String> {
+pub fn set_secret(state: State<AppState>, name: String, value: String) -> Result<(), String> {
     crate::secrets::set(&name, &value)?;
-    match name.as_str() {
-        "slack_token" => crate::secrets::SLACK_CHANGED.notify_one(),
-        "calendar_ics_url" => crate::secrets::CALENDAR_CHANGED.notify_one(),
-        _ => {}
-    }
+    // Finish any event already being processed and clear the previous
+    // account before the next poll can start, even if that poll fails.
+    let (source, changes) = match name.as_str() {
+        "slack_token" => ("slack", &crate::secrets::SLACK_CHANGED),
+        "calendar_ics_url" => ("calendar", &crate::secrets::CALENDAR_CHANGED),
+        _ => return Ok(()),
+    };
+    changes.send_modify(|_| {
+        state.health.clear(source);
+        state.triggers.clear_source(source);
+    });
     Ok(())
 }
 

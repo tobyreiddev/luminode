@@ -37,37 +37,40 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
             .expect("calendar HTTP client configuration is valid");
         let mut current: Option<String> = None; // uid of the meeting we're in
         let mut announced = HashSet::new(); // "soon" already fired
-        let mut interval = tokio::time::interval(Duration::from_secs(120));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut poller = super::Poller::new(&secrets::CALENDAR_CHANGED, 120);
         loop {
-            tokio::select! {
-                _ = interval.tick() => (),
-                _ = secrets::CALENDAR_CHANGED.notified() => interval.reset(),
+            if poller.tick().await {
+                current = None;
+                announced.clear();
             }
             let url = match secrets::get("calendar_ics_url") {
                 Ok(Some(url)) => url,
                 Err(message) => {
-                    health.failure("calendar", message);
+                    poller.update_health(|| health.failure("calendar", message));
                     continue;
                 }
                 Ok(None) => {
                     announced.clear();
                     if current.take().is_some() {
-                        let _ = bus.send(Event::new(
-                            "calendar",
-                            "meeting_ended",
-                            serde_json::Value::Null,
-                        ));
+                        poller.send(
+                            &bus,
+                            Event::new("calendar", "meeting_ended", serde_json::Value::Null),
+                        );
                     }
-                    health.idle("calendar", "Add an iCalendar URL to connect");
+                    poller.update_health(|| {
+                        health.idle("calendar", "Add an iCalendar URL to connect")
+                    });
                     continue;
                 }
             };
-            let Some(body) = fetch(&client, &url).await else {
-                health.failure("calendar", "Calendar fetch failed");
+            let Some(response) = poller.request(fetch(&client, &url)).await else {
                 continue;
             };
-            health.success("calendar");
+            let Some(body) = response else {
+                poller.update_health(|| health.failure("calendar", "Calendar fetch failed"));
+                continue;
+            };
+            poller.update_health(|| health.success("calendar"));
 
             let now = Timestamp::now();
             let events = parse_ics(&body, now);
@@ -79,11 +82,14 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
                 };
                 let key = (ev.uid.clone(), ev.start);
                 if announced.insert(key) {
-                    let _ = bus.send(Event::new(
-                        "calendar",
-                        "meeting_soon",
-                        serde_json::json!({ "summary": ev.summary, "minutes_until": mins }),
-                    ));
+                    poller.send(
+                        &bus,
+                        Event::new(
+                            "calendar",
+                            "meeting_soon",
+                            serde_json::json!({ "summary": ev.summary, "minutes_until": mins }),
+                        ),
+                    );
                 }
             }
             announced.retain(|(_, start)| *start > now);
@@ -95,19 +101,21 @@ pub fn spawn(bus: Bus, health: crate::health::HealthRegistry) {
                 .max_by_key(|e| e.start);
             match (ongoing, &current) {
                 (Some(ev), cur) if cur.as_deref() != Some(ev.uid.as_str()) => {
-                    let _ = bus.send(Event::new(
-                        "calendar",
-                        "meeting_started",
-                        serde_json::json!({ "summary": ev.summary }),
-                    ));
+                    poller.send(
+                        &bus,
+                        Event::new(
+                            "calendar",
+                            "meeting_started",
+                            serde_json::json!({ "summary": ev.summary }),
+                        ),
+                    );
                     current = Some(ev.uid.clone());
                 }
                 (None, Some(_)) => {
-                    let _ = bus.send(Event::new(
-                        "calendar",
-                        "meeting_ended",
-                        serde_json::Value::Null,
-                    ));
+                    poller.send(
+                        &bus,
+                        Event::new("calendar", "meeting_ended", serde_json::Value::Null),
+                    );
                     current = None;
                 }
                 _ => {}
