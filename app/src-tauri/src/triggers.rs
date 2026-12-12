@@ -92,6 +92,17 @@ struct Inner {
     last_fired: HashMap<i64, Instant>,
 }
 
+impl Inner {
+    fn clear_source(&mut self, source: &str, triggers: &[crate::store::Trigger]) {
+        let mut keys = std::collections::HashSet::new();
+        for trigger in triggers.iter().filter(|t| t.source == source) {
+            self.last_fired.remove(&trigger.id);
+            keys.insert(format!("trigger:{}", trigger.id));
+        }
+        self.overlays.retain(|o| !keys.contains(&o.key));
+    }
+}
+
 impl TriggerEngine {
     pub fn new(
         store: Store,
@@ -138,6 +149,14 @@ impl TriggerEngine {
     pub fn set_idle_dim_minutes(&self, minutes: u32) {
         self.idle_dim_minutes.store(minutes, Ordering::Relaxed);
         self.note_activity();
+    }
+
+    /// A disconnect or account switch invalidates the previous state.
+    /// Emitting a synthetic opposite event could activate unrelated rules.
+    pub fn clear_source(&self, source: &str) {
+        let triggers = self.store.list_triggers();
+        self.inner.lock().unwrap().clear_source(source, &triggers);
+        self.recompute();
     }
 
     /// Called for every event on the bus.
@@ -570,6 +589,42 @@ fn usage_color(fraction: f32) -> [u8; 3] {
 mod tests {
     use super::*;
     use crate::store::TriggerPolicy;
+
+    #[test]
+    fn disconnect_drops_presence_and_cooldown_without_touching_other_overlays() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        let mut rules = store.list_triggers();
+        let mut presence = rules[0].clone();
+        presence.id = 900;
+        presence.source = "slack".into();
+        presence.event_type = "presence_active".into();
+        presence.clear_event_type = Some("presence_away".into());
+        presence.duration_ms = None;
+        rules.push(presence);
+        let other = rules[0].id;
+        let other_key = format!("trigger:{other}");
+        let overlays = ["trigger:900", &other_key, "manual"]
+            .into_iter()
+            .map(|key| Overlay {
+                key: key.into(),
+                name: key.into(),
+                spec: AnimSpec::off(),
+                priority: 1,
+                expires_at: None,
+            })
+            .collect();
+        let mut inner = Inner {
+            overlays,
+            snooze_until: None,
+            last_fired: HashMap::from([(900, Instant::now()), (other, Instant::now())]),
+        };
+        inner.clear_source("slack", &rules);
+        assert_eq!(inner.overlays.len(), 2);
+        assert_eq!(inner.overlays[0].key, other_key);
+        assert_eq!(inner.overlays[1].key, "manual");
+        assert!(!inner.last_fired.contains_key(&900));
+        assert!(inner.last_fired.contains_key(&other));
+    }
 
     #[test]
     fn payload_conditions_support_dot_and_pointer_paths() {

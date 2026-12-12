@@ -22,6 +22,9 @@ pub struct Event {
     /// Milliseconds since the unix epoch.
     #[serde(default = "now_ms")]
     pub ts: i64,
+    /// Snapshot of the poller's change notification, without any secret.
+    #[serde(skip)]
+    pub(crate) poll_version: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 impl Event {
@@ -31,6 +34,17 @@ impl Event {
             event_type: event_type.to_string(),
             payload,
             ts: now_ms(),
+            poll_version: None,
+        }
+    }
+
+    /// Drop results queued before a credential change. Hold the read guard
+    /// through dispatch so the change cannot race a late overlay or log entry.
+    pub fn if_current(mut self, dispatch: impl FnOnce(Self)) {
+        let poll = self.poll_version.take();
+        let version = poll.as_ref().map(|rx| rx.borrow());
+        if !version.as_ref().is_some_and(|v| v.has_changed()) {
+            dispatch(self);
         }
     }
 }
