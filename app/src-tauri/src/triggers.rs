@@ -676,9 +676,9 @@ mod tests {
         assert!(!e.recompute().overlays[0].winning);
         e.snooze(0);
         assert!(e.recompute().overlays[0].winning);
-        e.store.set_setting("quiet_enabled", "true");
-        e.store.set_setting("quiet_start", "00:00");
-        e.store.set_setting("quiet_end", "24:00");
+        e.store.set_setting("quiet_enabled", "true").unwrap();
+        e.store.set_setting("quiet_start", "00:00").unwrap();
+        e.store.set_setting("quiet_end", "24:00").unwrap();
         assert!(!e.recompute().overlays[0].winning);
         e.set_manual(AnimSpec::default(), None);
         assert_eq!(e.recompute().active_name, "Manual control");
