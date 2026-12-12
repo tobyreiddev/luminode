@@ -2,10 +2,7 @@
 //! stays a thin layer: every command delegates to the store, trigger
 //! engine, or device manager.
 
-use crate::store::{
-    ImportAnimation, ImportBundle, ImportSchedule, ImportTrigger, MAX_ANIMATIONS, MAX_SCHEDULES,
-    MAX_TRIGGERS,
-};
+use crate::store::{ConfigFile, MAX_ANIMATIONS, MAX_CONFIG_BYTES, MAX_SCHEDULES, MAX_TRIGGERS};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -632,16 +629,6 @@ pub fn delete_schedule(state: State<AppState>, id: i64) -> Result<(), String> {
 // Animations are referenced by *name* in the file, so a config moves between
 // machines whose row ids differ. Import upserts by name — nothing is deleted.
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ConfigFile {
-    version: u32,
-    #[serde(flatten)]
-    bundle: ImportBundle,
-}
-
-const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
-
 fn json_path(path: &Path) -> Result<(), String> {
     if !path
         .extension()
@@ -681,68 +668,9 @@ pub async fn export_config(
 }
 
 fn config_json(store: &crate::store::Store) -> Result<String, String> {
-    let animations = store.list_animations();
-    let name_of = |id: i64| {
-        animations
-            .iter()
-            .find(|a| a.id == id)
-            .map(|a| a.name.clone())
-    };
-    let file = ConfigFile {
-        version: 1,
-        bundle: ImportBundle {
-            animations: animations
-                .iter()
-                .map(|a| ImportAnimation {
-                    name: a.name.clone(),
-                    spec: a.spec.clone(),
-                    builtin: a.builtin,
-                    duration_ms: a.duration_ms,
-                })
-                .collect(),
-            triggers: store
-                .list_triggers()
-                .into_iter()
-                .map(|t| {
-                    Ok(ImportTrigger {
-                        animation: name_of(t.animation_id)
-                            .ok_or("Rule references a missing animation")?,
-                        name: t.name,
-                        source: t.source,
-                        event_type: t.event_type,
-                        clear_event_type: t.clear_event_type,
-                        priority: t.priority,
-                        duration_ms: t.duration_ms,
-                        enabled: t.enabled,
-                        policy: t.policy,
-                    })
-                })
-                .collect::<Result<_, &str>>()?,
-            schedules: store
-                .list_schedules()
-                .into_iter()
-                .map(|s| ImportSchedule {
-                    animation: s.animation_id.and_then(name_of),
-                    name: s.name,
-                    time: s.time,
-                    action: s.action,
-                    event_type: s.event_type,
-                    enabled: s.enabled,
-                })
-                .collect(),
-            idle_animation: store
-                .setting("idle_animation_id")
-                .and_then(|v| v.parse().ok())
-                .and_then(name_of),
-            idle_mode: store.setting("idle_mode"),
-        },
-    };
-    validate_config(&file, &animations)?;
-    let json = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())?;
-    if json.len() > MAX_CONFIG_BYTES as usize {
-        return Err("Configuration exceeds the 2 MiB import limit".into());
-    }
-    Ok(json)
+    let file = store.config_file().map_err(|e| e.to_string())?;
+    validate_config(&file, &[])?;
+    file.json().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1017,6 +945,7 @@ pub fn simulate_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::ImportTrigger;
     use serde_json::json;
 
     #[test]
@@ -1113,6 +1042,51 @@ mod tests {
         store.reorder_triggers(&ids).unwrap();
         store.undo_import().unwrap();
         assert_eq!(config_json(&store).unwrap(), original);
+    }
+
+    #[test]
+    fn merged_config_must_fit_the_import_byte_limit() {
+        let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let original = config_json(&store).unwrap();
+        let mut file: ConfigFile = serde_json::from_str(&original).unwrap();
+        file.bundle.triggers.truncate(1);
+        let policy = &mut file.bundle.triggers[0].policy;
+        policy.payload_path = Some("build".into());
+        policy.payload_equals = Some(json!("x".repeat(1_050_000)));
+        store.import_bundle(&file.bundle).unwrap();
+        let before = config_json(&store).unwrap();
+
+        file.bundle.triggers[0].name = "Second large rule".into();
+        assert!(serde_json::to_vec(&file).unwrap().len() < MAX_CONFIG_BYTES as usize);
+        validate_config(&file, &store.list_animations()).unwrap();
+        assert!(store.import_bundle(&file.bundle).is_err());
+        assert_eq!(config_json(&store).unwrap(), before);
+        let mut extra = store.list_triggers().remove(0);
+        extra.id = 0;
+        extra.name = "Another large rule".into();
+        extra.policy = file.bundle.triggers.remove(0).policy;
+        assert!(store.save_trigger(&extra).is_err());
+        assert_eq!(config_json(&store).unwrap(), before);
+        store.undo_import().unwrap();
+        assert_eq!(config_json(&store).unwrap(), original);
+    }
+
+    #[test]
+    fn compact_export_can_round_trip_when_indentation_would_exceed_the_limit() {
+        let store = crate::store::Store::open(Path::new(":memory:")).unwrap();
+        let mut file = store.config_file().unwrap();
+        let policy = &mut file.bundle.triggers[0].policy;
+        policy.payload_path = Some("nested".into());
+        policy.payload_equals = Some(json!(vec![0; 200_000]));
+        assert!(serde_json::to_vec_pretty(&file).unwrap().len() > MAX_CONFIG_BYTES as usize);
+        store.import_bundle(&file.bundle).unwrap();
+        let export = config_json(&store).unwrap();
+        assert!(export.len() <= MAX_CONFIG_BYTES as usize);
+        let decoded: ConfigFile = serde_json::from_str(&export).unwrap();
+        assert_eq!(
+            decoded.bundle.triggers[0].policy.payload_equals,
+            file.bundle.triggers[0].policy.payload_equals
+        );
     }
 
     #[test]
