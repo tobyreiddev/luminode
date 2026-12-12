@@ -631,16 +631,13 @@ fn handle_probe_result(
             // CDC port, the 32U4 sometimes goes mute (writes vanish, no
             // replies) until the MCU is reset. Remedy: the standard
             // 1200bps "touch" — the board reboots and re-enumerates with
-            // working CDC. Once per port per run keeps this from
-            // harassing a device that's simply not ours.
-            // Never reset a different Arduino just because it shares a vendor ID.
+            // working CDC. Only reset a board identified by its USB serial
+            // number, once until it reconnects successfully.
             if *count >= 3
                 && !probes.touched.contains(&res.port)
                 && list_candidates().iter().any(|c| {
                     c.port == res.port
-                        && ctx
-                            .store
-                            .matches_device(c.serial_number.as_deref(), &c.port)
+                        && ctx.store.matches_device_serial(c.serial_number.as_deref())
                 })
             {
                 probes.touched.insert(res.port.clone());
@@ -826,13 +823,26 @@ mod tests {
         }];
         assert!(auto_candidate(&store, &ports).is_some());
         store.save_device_identity(Some("a"), "usb1", 33, "1");
-        assert!(store.matches_device(Some("a"), "usb2"));
-        assert!(!store.matches_device(Some("b"), "usb1"));
         store.clear_device_identity().unwrap();
         assert!(auto_candidate(&store, &ports).is_none());
         assert!(store.known_devices().is_empty());
         store.save_device_identity(Some("a"), "usb2", 33, "1");
         assert!(auto_candidate(&store, &ports).is_some());
+    }
+
+    #[test]
+    fn automatic_reset_requires_a_nonblank_matching_serial() {
+        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
+        for serial in [None, Some(""), Some("  ")] {
+            store.save_device_identity(serial, "usb1", 33, "1");
+            assert!(!store.matches_device_serial(serial));
+        }
+        store.save_device_identity(Some("a"), "usb1", 33, "1");
+        assert!(!store.matches_device_serial(None));
+        assert!(!store.matches_device_serial(Some("b")));
+        assert!(store.matches_device_serial(Some("a")));
+        store.clear_device_identity().unwrap();
+        assert!(!store.matches_device_serial(Some("a")));
     }
 
     #[test]

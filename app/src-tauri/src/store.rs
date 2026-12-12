@@ -786,15 +786,11 @@ impl Store {
         .flatten()
     }
 
-    pub fn matches_device(&self, serial: Option<&str>, port: &str) -> bool {
-        let conn = self.0.lock().unwrap();
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM device WHERE serial_number = ?1
-            OR (serial_number IS NULL AND last_port = ?2 AND ?1 IS NULL))",
-            params![serial, port],
-            |row| row.get(0),
-        )
-        .unwrap_or(false)
+    /// USB port paths can be reused by an unrelated board after unplugging.
+    pub fn matches_device_serial(&self, serial: Option<&str>) -> bool {
+        serial.is_some_and(|s| {
+            !s.trim().is_empty() && self.device_serial_number().as_deref() == Some(s)
+        })
     }
 
     pub fn save_device_identity(
