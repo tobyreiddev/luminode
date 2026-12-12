@@ -43,6 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
+      - run: c++ -std=c++11 -Wall -Wextra -Werror firmware/tests/serial_input.cpp -o /tmp/serial-input && /tmp/serial-input
       - run: arduino-cli core update-index
       - run: arduino-cli core install arduino:avr
       - run: arduino-cli lib install "FastLED@3.7.8" "ArduinoJson@6.21.6"

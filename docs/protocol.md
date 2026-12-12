@@ -46,7 +46,7 @@ Used for the connection handshake ("is this port really a Luminode
 device?") and as a heartbeat every 3 s. Reply:
 
 ```json
-{"evt":"pong","fw":"0.4.0","proto":4,"leds":33}
+{"evt":"pong","fw":"0.4.1","proto":4,"leds":33}
 ```
 
 ### `frame` — raw pixel data
@@ -175,7 +175,7 @@ event bus, so they show up in the UI's event log.
 ```
 $ arduino-cli monitor -p /dev/cu.usbmodemXXXX --config 115200
 {"cmd":"ping"}
-{"evt":"pong","fw":"0.4.0","proto":4,"leds":33}
+{"evt":"pong","fw":"0.4.1","proto":4,"leds":33}
 {"cmd":"effect","name":"solid","color":[255,0,0],"level":0.4}
 {"evt":"ok"}
 {"cmd":"effect","name":"progress","color":[0,200,120],"progress":0.66}
