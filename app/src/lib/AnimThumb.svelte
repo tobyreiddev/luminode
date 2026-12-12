@@ -27,9 +27,7 @@
   }
 
   $effect(() => {
-    // JSON round-trip: tracks every field of the spec deeply, and hands
-    // invoke a plain object rather than the $state proxy.
-    const plain = JSON.parse(JSON.stringify(spec)) as AnimSpec;
+    const plain = $state.snapshot(spec);
     if (!canvas) return;
 
     let raf = 0;
