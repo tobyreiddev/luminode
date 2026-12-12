@@ -128,7 +128,7 @@ cp target/release/lightctl ~/bin/   # or anywhere on PATH
 ```
 
 The app is tray-first: closing the window hides it; quit from the tray menu.
-On macOS it runs as an accessory (no dock icon).
+On macOS you can reopen the hidden window from the Dock or the tray.
 
 ## Distributing to another Mac
 
@@ -222,7 +222,7 @@ when this fires. If you're ever debugging by hand, the same remedy is
   plays for that long wherever it's shown — trigger fire or manual Apply —
   then falls away and **whatever was running underneath returns**. That
   interrupt-and-return is the overlay stack doing its job, not a special
-  case. Transitions crossfade (~250 ms), so nothing ever hard-cuts.
+  case. The live preview crossfades over ~250 ms. The strip switches directly to keep USB traffic low.
 - **Triggers** — `on <source>/<type> [until <type>] show <animation>
 [expires after S seconds]`. **Priority is list order: drag rows to
   reorder, higher wins** when several fire at once. Each row has an
@@ -234,6 +234,12 @@ when this fires. If you're ever debugging by hand, the same remedy is
   length". Ships with defaults: CLI progress bar, command succeeded/failed
   flashes, screen locked → off, display asleep → off, Claude Code
   working/finished/usage, meeting/call → red.
+- **Scenes and quiet hours** — give rules a scene name, then select the active
+  scene in Rules. Use `*` for a rule that applies in every scene. Quiet hours
+  in Settings suppress automatic lighting while allowing manual control.
+  Events still update the stack, so ongoing meetings can resume when quiet hours end.
+- **Previews** — Try on strip and Identify temporarily override manual control.
+  Close the editor or leave Rules to release a preview. The previous manual setting returns.
 - **Schedules** — daily clock actions, local time. Two kinds: **emit** puts
   `time/<type>` on the bus at HH:MM (pair with a trigger: "at 22:00 emit
   `evening`" + "on time/evening show Night Breathe until time/morning"),
