@@ -27,14 +27,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serialport = "4"
 # `bundled` compiles SQLite from source so there is no system dependency.
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 # Tauri's async runtime is tokio; we depend on it directly for the unix
 # socket listener (lightctl) and the broadcast event bus.
 tokio = { version = "1", features = ["net", "time", "io-util", "sync", "rt", "macros"] }
 # Slack + calendar polling. rustls so there's no OpenSSL system dependency.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 # OS keychain for integration secrets (secrets policy: never SQLite/JSON).
-keyring = { version = "3", features = ["apple-native", "windows-native"] }
+keyring = "4"
 # Codex hooks live in ~/.codex/config.toml; toml_edit rewrites just the table
 # we touch and leaves the rest of the file (comments included) byte-identical.
 toml_edit = "0.25"
