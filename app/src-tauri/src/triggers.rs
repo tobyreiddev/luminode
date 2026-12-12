@@ -33,9 +33,41 @@ const MANUAL_PRIORITY: i32 = i32::MAX - 1;
 /// activity.
 const IDLE_DIM_SCALE: u8 = 64;
 
+/// Keep event values separate so a live edit can replace animation defaults.
+#[derive(Clone, Copy, Default)]
+struct EventProgress {
+    percent: Option<f32>,
+    session: Option<f32>,
+    weekly: Option<f32>,
+}
+
+impl EventProgress {
+    fn from_event(ev: &Event) -> Self {
+        let read = |key: &str| ev.payload.get(key).and_then(|v| v.as_f64()).map(fraction);
+        Self {
+            percent: read("percent"),
+            session: read("session"),
+            weekly: read("weekly"),
+        }
+    }
+
+    fn apply(self, mut spec: AnimSpec) -> AnimSpec {
+        match spec.effect.as_str() {
+            "progress" => spec.progress = self.percent.or(spec.progress),
+            "dual_progress" => {
+                spec.progress = self.session.or(spec.progress);
+                spec.progress2 = self.weekly.or(spec.progress2);
+            }
+            _ => {}
+        }
+        spec
+    }
+}
+
 #[derive(Clone)]
 struct Overlay {
     rule: Option<Trigger>,
+    event_progress: EventProgress,
     key: String,
     name: String,
     spec: AnimSpec,
@@ -92,17 +124,6 @@ struct Inner {
     last_fired: HashMap<i64, Instant>,
 }
 
-impl Inner {
-    fn clear_source(&mut self, source: &str, triggers: &[crate::store::Trigger]) {
-        let mut keys = std::collections::HashSet::new();
-        for trigger in triggers.iter().filter(|t| t.source == source) {
-            self.last_fired.remove(&trigger.id);
-            keys.insert(format!("trigger:{}", trigger.id));
-        }
-        self.overlays.retain(|o| !keys.contains(&o.key));
-    }
-}
-
 impl TriggerEngine {
     pub fn new(
         store: Store,
@@ -154,8 +175,19 @@ impl TriggerEngine {
     /// A disconnect or account switch invalidates the previous state.
     /// Emitting a synthetic opposite event could activate unrelated rules.
     pub fn clear_source(&self, source: &str) {
-        let triggers = self.store.list_triggers();
-        self.inner.lock().unwrap().clear_source(source, &triggers);
+        let mut inner = self.inner.lock().unwrap();
+        inner
+            .overlays
+            .retain(|o| o.rule.as_ref().is_none_or(|t| t.source != source));
+        for trigger in self
+            .store
+            .list_triggers()
+            .iter()
+            .filter(|t| t.source == source)
+        {
+            inner.last_fired.remove(&trigger.id);
+        }
+        drop(inner);
         self.recompute();
     }
 
@@ -164,6 +196,7 @@ impl TriggerEngine {
         // Any event is activity: keep the strip at full brightness while
         // things are happening. The recompute at the end restores it.
         self.mark_active();
+        let event_progress = EventProgress::from_event(ev);
         if ev.source == "claude" && ev.event_type == "active" {
             // Whichever session just took a prompt becomes the one the usage
             // gauge follows. Prompts without a session_id (older bridge) leave
@@ -182,15 +215,11 @@ impl TriggerEngine {
             let from = ev.payload.get("session_id").and_then(|v| v.as_str());
             let owned = usage_belongs_to_active(owner.as_deref(), from);
             drop(owner);
-            if owned {
-                let session = ev.payload.get("session").and_then(|v| v.as_f64());
-                let weekly = ev.payload.get("weekly").and_then(|v| v.as_f64());
-                if session.is_some() || weekly.is_some() {
-                    *self.claude_usage.lock().unwrap() = Some((
-                        fraction(session.unwrap_or(0.0)),
-                        fraction(weekly.unwrap_or(0.0)),
-                    ));
-                }
+            if owned && (event_progress.session.is_some() || event_progress.weekly.is_some()) {
+                *self.claude_usage.lock().unwrap() = Some((
+                    event_progress.session.unwrap_or(0.0),
+                    event_progress.weekly.unwrap_or(0.0),
+                ));
             }
             // Falls through: the recompute below refreshes the idle bar,
             // and any user trigger on claude/usage still gets its shot.
@@ -233,27 +262,12 @@ impl TriggerEngine {
             let Some(animation) = self.store.animation(trigger.animation_id) else {
                 continue;
             };
-            let mut spec = animation.spec.clone();
-            // Progress effects are parameterized by the event itself.
-            if spec.effect == "progress" {
-                if let Some(percent) = ev.payload.get("percent").and_then(|v| v.as_f64()) {
-                    spec.progress = Some(fraction(percent));
-                }
-            }
-            if spec.effect == "dual_progress" {
-                // e.g. claude/usage {"session": 23.5, "weekly": 61.0}
-                if let Some(pct) = ev.payload.get("session").and_then(|v| v.as_f64()) {
-                    spec.progress = Some(fraction(pct));
-                }
-                if let Some(pct) = ev.payload.get("weekly").and_then(|v| v.as_f64()) {
-                    spec.progress2 = Some(fraction(pct));
-                }
-            }
             let overlay = Overlay {
                 rule: Some(trigger.clone()),
+                event_progress,
                 key: format!("trigger:{}", trigger.id),
                 name: trigger.name.clone(),
-                spec,
+                spec: event_progress.apply(animation.spec),
                 priority: trigger.priority,
                 // Trigger's own expiry wins; else the animation's intrinsic
                 // length ("a flash is 2s wherever it plays"); else forever.
@@ -298,6 +312,7 @@ impl TriggerEngine {
             .retain(|o| o.key != key && o.key != "preview");
         inner.overlays.push(Overlay {
             rule: None,
+            event_progress: EventProgress::default(),
             key: key.into(),
             name: name.into(),
             spec,
@@ -366,12 +381,16 @@ impl TriggerEngine {
             let Some(t) = by_id.get(&previous.id).copied() else {
                 return false;
             };
+            // Cooldown only gates future events. Keep the current overlay and
+            // its original firing time when the match criteria are unchanged.
             if !t.enabled
                 || (t.policy.profile != "*" && t.policy.profile != active_profile)
                 || t.source != previous.source
                 || t.event_type != previous.event_type
                 || t.clear_event_type != previous.clear_event_type
-                || t.policy != previous.policy
+                || t.policy.profile != previous.policy.profile
+                || t.policy.payload_path != previous.policy.payload_path
+                || t.policy.payload_equals != previous.policy.payload_equals
             {
                 last_fired.remove(&t.id);
                 return false;
@@ -379,14 +398,7 @@ impl TriggerEngine {
             let Some(animation) = self.store.animation(t.animation_id) else {
                 return false;
             };
-            let mut spec = animation.spec;
-            if o.spec.effect == spec.effect
-                && matches!(spec.effect.as_str(), "progress" | "dual_progress")
-            {
-                spec.progress = o.spec.progress;
-                spec.progress2 = o.spec.progress2;
-            }
-            o.spec = spec;
+            o.spec = o.event_progress.apply(animation.spec);
             o.priority = t.priority;
             o.name.clone_from(&t.name);
             o.rule = Some(t.clone());
@@ -592,38 +604,37 @@ mod tests {
 
     #[test]
     fn disconnect_drops_presence_and_cooldown_without_touching_other_overlays() {
-        let store = Store::open(std::path::Path::new(":memory:")).unwrap();
-        let mut rules = store.list_triggers();
-        let mut presence = rules[0].clone();
-        presence.id = 900;
+        let e = engine();
+        let mut presence = e
+            .store
+            .list_triggers()
+            .into_iter()
+            .find(|t| t.event_type == "call_started")
+            .unwrap();
+        presence.id = 0;
+        presence.name = "Slack active".into();
         presence.source = "slack".into();
         presence.event_type = "presence_active".into();
         presence.clear_event_type = Some("presence_away".into());
-        presence.duration_ms = None;
-        rules.push(presence);
-        let other = rules[0].id;
-        let other_key = format!("trigger:{other}");
-        let overlays = ["trigger:900", &other_key, "manual"]
-            .into_iter()
-            .map(|key| Overlay {
-                key: key.into(),
-                name: key.into(),
-                spec: AnimSpec::off(),
-                priority: 1,
-                expires_at: None,
-            })
-            .collect();
-        let mut inner = Inner {
-            overlays,
-            snooze_until: None,
-            last_fired: HashMap::from([(900, Instant::now()), (other, Instant::now())]),
-        };
-        inner.clear_source("slack", &rules);
-        assert_eq!(inner.overlays.len(), 2);
-        assert_eq!(inner.overlays[0].key, other_key);
-        assert_eq!(inner.overlays[1].key, "manual");
-        assert!(!inner.last_fired.contains_key(&900));
-        assert!(inner.last_fired.contains_key(&other));
+        presence.policy.cooldown_ms = Some(60_000);
+        e.store.save_trigger(&presence).unwrap();
+        let active = Event::new("slack", "presence_active", serde_json::Value::Null);
+        e.on_event(&active);
+        assert_eq!(e.recompute().active_name, presence.name);
+        e.on_event(&Event::new(
+            "system",
+            "call_started",
+            serde_json::Value::Null,
+        ));
+        e.set_manual(AnimSpec::off(), None);
+        e.clear_source("slack");
+        assert_eq!(e.recompute().active_name, "Manual control");
+        e.clear_manual();
+        let state = e.recompute();
+        assert_eq!(state.overlays.len(), 1);
+        assert_eq!(state.active_name, "On a call (mic in use)");
+        e.on_event(&active);
+        assert_eq!(e.recompute().overlays.len(), 2);
     }
 
     #[test]
@@ -715,6 +726,75 @@ mod tests {
         e.store.save_trigger(&rule).unwrap();
         e.sync_with_store();
         assert!(e.recompute().overlays.is_empty());
+    }
+
+    #[test]
+    fn cooldown_edits_keep_an_active_call_and_its_original_fire_time() {
+        let e = engine();
+        let mut rule = e
+            .store
+            .list_triggers()
+            .into_iter()
+            .find(|t| t.event_type == "call_started")
+            .unwrap();
+        let start = Event::new("system", "call_started", serde_json::json!({}));
+        e.on_event(&start);
+        let fired = e.inner.lock().unwrap().last_fired[&rule.id];
+        rule.policy.cooldown_ms = Some(60_000);
+        e.store.save_trigger(&rule).unwrap();
+        e.sync_with_store();
+        assert_eq!(e.recompute().active_name, rule.name);
+        assert_eq!(e.inner.lock().unwrap().last_fired[&rule.id], fired);
+
+        e.on_event(&Event::new("system", "call_ended", serde_json::json!({})));
+        assert!(e.recompute().overlays.is_empty());
+        e.on_event(&start);
+        assert!(e.recompute().overlays.is_empty());
+    }
+
+    #[test]
+    fn progress_edits_refresh_defaults_and_keep_only_event_supplied_values() {
+        let e = engine();
+        let rule = e
+            .store
+            .list_triggers()
+            .into_iter()
+            .find(|t| t.event_type == "progress")
+            .unwrap();
+        let mut animation = e.store.animation(rule.animation_id).unwrap();
+        let save = |spec: &AnimSpec| {
+            e.store
+                .update_animation(animation.id, &animation.name, spec, None)
+                .unwrap();
+            e.sync_with_store();
+        };
+        e.on_event(&Event::new("cli", "progress", serde_json::json!({})));
+        animation.spec.progress = Some(0.8);
+        save(&animation.spec);
+        assert_eq!(e.engine.current_spec().progress, Some(0.8));
+
+        e.on_event(&Event::new(
+            "cli",
+            "progress",
+            serde_json::json!({"percent":25}),
+        ));
+        animation.spec.progress = Some(0.4);
+        save(&animation.spec);
+        assert_eq!(e.engine.current_spec().progress, Some(0.25));
+
+        animation.spec.effect = "dual_progress".into();
+        animation.spec.progress2 = Some(0.1);
+        save(&animation.spec);
+        e.on_event(&Event::new(
+            "cli",
+            "progress",
+            serde_json::json!({"session":50}),
+        ));
+        animation.spec.progress2 = Some(0.9);
+        save(&animation.spec);
+        let current = e.engine.current_spec();
+        assert_eq!(current.progress, Some(0.5));
+        assert_eq!(current.progress2, Some(0.9));
     }
 
     #[test]
