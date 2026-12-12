@@ -315,28 +315,7 @@ fn handle_msg(ctx: &DeviceCtx, conn: &mut Option<Connection>, prober: &mut Probe
                 });
                 spec.level = 1.0;
             }
-            let mut cmd = serde_json::json!({
-                "cmd": "effect",
-                "name": spec.effect,
-                "color": spec.color,
-                "speed": round3(spec.speed),
-            });
-            if spec.level < 1.0 {
-                cmd["level"] = serde_json::json!(round3(spec.level));
-            }
-            if let Some(c2) = spec.color2 {
-                cmd["color2"] = serde_json::json!(c2);
-            }
-            if let Some(p) = spec.progress {
-                cmd["progress"] = serde_json::json!(round3(p));
-            }
-            if let Some(p) = spec.progress2 {
-                cmd["progress2"] = serde_json::json!(round3(p));
-            }
-            if let Some(kf) = &spec.keyframes {
-                cmd["kf"] = serde_json::json!(crate::animation::frame_to_hex(kf));
-            }
-            write_line(ctx, conn, &cmd.to_string());
+            write_line(ctx, conn, &effect_line(&spec));
         }
         DeviceMsg::Progress(a, b) => {
             // Stays under 64 bytes — a single USB packet (see the DeviceMsg
@@ -400,6 +379,41 @@ fn handle_msg(ctx: &DeviceCtx, conn: &mut Option<Connection>, prober: &mut Probe
             disconnect(ctx, conn, "device forgotten");
         }
     }
+}
+
+fn effect_line(spec: &AnimSpec) -> String {
+    // Saved specs can contain unused fields. Sending both gauge values and
+    // 16 stops can exceed the firmware's 239-byte limit, and even an empty
+    // kf field makes the firmware reject a non-keyframe effect.
+    let mut cmd = serde_json::json!({
+        "cmd": "effect",
+        "name": spec.effect,
+        "color": spec.color,
+        "speed": round3(spec.speed),
+    });
+    if spec.level < 1.0 {
+        cmd["level"] = serde_json::json!(round3(spec.level));
+    }
+    if let Some(c2) = spec.color2 {
+        cmd["color2"] = serde_json::json!(c2);
+    }
+    match spec.effect.as_str() {
+        "progress" | "dual_progress" => {
+            if let Some(p) = spec.progress {
+                cmd["progress"] = serde_json::json!(round3(p));
+            }
+            if let Some(p) = spec.progress2 {
+                cmd["progress2"] = serde_json::json!(round3(p));
+            }
+        }
+        "keyframes" => {
+            if let Some(kf) = &spec.keyframes {
+                cmd["kf"] = serde_json::json!(crate::animation::frame_to_hex(kf));
+            }
+        }
+        _ => {}
+    }
+    cmd.to_string()
 }
 
 /// f32→JSON produces 17-digit floats; 3 decimals is plenty for a 33-pixel
@@ -855,6 +869,33 @@ mod tests {
             &batch[..],
             [DeviceMsg::Brightness(5), DeviceMsg::Frame(_)]
         ));
+    }
+
+    #[test]
+    fn valid_saved_effects_fit_the_firmware_line_buffer() {
+        // Old or imported specs can retain fields from another effect.
+        let mut spec = AnimSpec {
+            effect: "keyframes".into(),
+            color: [255; 3],
+            color2: Some([255; 3]),
+            speed: 0.123,
+            level: 0.456,
+            progress: Some(0.123),
+            progress2: Some(0.456),
+            keyframes: Some(vec![[255; 3]; 16]),
+        };
+        spec.validate().unwrap();
+        let line = effect_line(&spec);
+        assert!(line.len() <= 239, "effect has {} bytes", line.len());
+        let cmd: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(cmd["kf"].as_str().unwrap().len(), 96);
+
+        spec.effect = "dual_progress".into();
+        spec.keyframes = Some(vec![]);
+        spec.validate().unwrap();
+        let cmd: serde_json::Value = serde_json::from_str(&effect_line(&spec)).unwrap();
+        assert!(cmd.get("kf").is_none());
+        assert_eq!(cmd["progress2"], 0.456);
     }
 
     #[test]
