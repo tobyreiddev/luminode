@@ -102,8 +102,10 @@ pub fn run() {
             // backpressure means "skip frames", never "stall the engine".
             let (device_tx, device_rx) = std::sync::mpsc::sync_channel::<DeviceMsg>(8);
 
-            let trigger_engine =
-                TriggerEngine::new(store.clone(), engine.clone(), app.handle().clone());
+            let handle = app.handle().clone();
+            let trigger_engine = TriggerEngine::new(store.clone(), engine.clone(), move |state| {
+                let _ = handle.emit("engine:active", state);
+            });
 
             device::spawn(
                 device::DeviceCtx {
@@ -194,6 +196,7 @@ pub fn run() {
         .on_window_event(|window, event| {
             // Close hides — the app lives in the tray, quitting is explicit.
             if let WindowEvent::CloseRequested { api, .. } = event {
+                window.state::<AppState>().triggers.clear_preview();
                 let _ = window.hide();
                 api.prevent_close();
             }
@@ -205,6 +208,7 @@ pub fn run() {
             commands::forget_device,
             commands::set_manual,
             commands::clear_manual,
+            commands::set_editor_preview,
             commands::set_brightness,
             commands::get_brightness,
             commands::set_power,

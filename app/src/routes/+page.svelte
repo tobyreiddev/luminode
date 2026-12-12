@@ -76,6 +76,7 @@
   let triggers = $state<Trigger[]>([]);
   let profiles = $state<string[]>(["Default"]);
   let activeProfile = $state("Default");
+  let quiet = $state({ enabled: false, start: "22:00", end: "07:00" });
   let conditionValue = $state("");
   let schedules = $state<Schedule[]>([]);
   // Animation id, or "claude_usage" for the live session/weekly gauge.
@@ -112,10 +113,6 @@
   let eaLevelPct = $state(100);
   let eaKeyframes = $state<string[]>([]);
   let eaDurationS = $state("");
-  // "Try on strip" pins a manual overlay (priority i32::MAX, no expiry) so the
-  // preview holds while editing. Track it so closing the editor releases it —
-  // otherwise the pin outlives the editor and silently blocks every trigger
-  // (Claude working, meetings, …) until the app restarts.
   let editorPreviewActive = $state(false);
 
   // --- trigger + animation editors, expanded inline into their cards ---
@@ -178,7 +175,8 @@
   }
 
   async function applyManual() {
-    await invoke("set_manual", { spec: manualSpec() });
+    await releaseEditorPreview();
+    await invoke("set_manual", { spec: manualSpec() }).catch(reportError);
   }
   async function releaseManual() {
     await invoke("clear_manual");
@@ -272,7 +270,7 @@
   // Effect name of whatever a winning overlay is currently showing, for the
   // Overview status line.
   function rulePatternFromKey(key: string): string {
-    if (key === "manual") return "manual";
+    if (key === "manual" || key === "preview") return key;
     const id = Number(key.replace("trigger:", ""));
     const t = triggers.find((x) => x.id === id);
     return t ? rulePattern(t) : "idle";
@@ -286,10 +284,10 @@
     editingTrigger = structuredClone($state.snapshot(t)) as Trigger;
     conditionValue = t.policy.payloadEquals == null ? "" : JSON.stringify(t.policy.payloadEquals);
     expandedRuleId = t.id;
-    editingAnimation = null;
-    expandedAnimId = null;
+    cancelAnimEdit();
   }
   function addRule() {
+    cancelAnimEdit();
     editingTrigger = newTrigger();
     conditionValue = "";
     expandedRuleId = null; // the new-rule card is keyed on id 0
@@ -310,6 +308,7 @@
     expandedRuleId = null;
   }
   function addAnimation() {
+    cancelRuleEdit();
     startEditAnimation(null);
     expandedAnimId = null; // the new-animation card is keyed on id 0
   }
@@ -376,16 +375,17 @@
     animations = await invoke("list_animations");
   }
   async function tryEditorOnStrip() {
-    await invoke("set_manual", { spec: editorSpec() });
     editorPreviewActive = true;
+    try {
+      await invoke("set_editor_preview", { spec: editorSpec() });
+    } catch (e) { reportError(e); }
   }
-  // Release a "Try on strip" preview when the editor closes so it can't linger
-  // as a max-priority overlay masking every trigger.
   async function releaseEditorPreview() {
     if (!editorPreviewActive) return;
     editorPreviewActive = false;
-    await invoke("clear_manual");
+    await invoke("set_editor_preview", { spec: null }).catch(reportError);
   }
+
   async function saveManualAsAnimation() {
     const name = manualSaveName?.trim();
     if (!name) return;
@@ -399,15 +399,17 @@
     animations = await invoke("list_animations");
   }
   async function applyAnimation(id: number) {
-    await invoke("apply_animation", { id });
+    await releaseEditorPreview();
+    await invoke("apply_animation", { id }).catch(reportError);
   }
   async function deleteAnimation(id: number) {
     const animation = animations.find((a) => a.id === id);
     const affected = triggers.filter((t) => t.animationId === id).length;
     if (!await confirm(`Delete “${animation?.name ?? "animation"}”?${affected ? ` This also removes ${affected} trigger(s).` : ""}`)) return;
     try { await invoke("delete_animation", { id }); } catch (e) { reportError(e); return; }
-    animations = await invoke("list_animations");
-    triggers = await invoke("list_triggers");
+    if (editingAnimation?.id === id) cancelAnimEdit();
+    if (editingTrigger?.animationId === id) cancelRuleEdit();
+    await reloadCollections();
   }
   async function loadIdle() {
     const [mode, id] = await Promise.all([
@@ -423,6 +425,20 @@
       await invoke("set_idle_animation", { id: idleSelection });
       await invoke("set_idle_mode", { mode: "animation" });
     }
+  }
+
+  async function changeProfile(profile: string) {
+    try {
+      await invoke("set_active_profile", { profile });
+      activeProfile = profile;
+    } catch (e) { reportError(e); }
+  }
+
+  async function saveQuietHours() {
+    try {
+      await invoke("set_quiet_hours", { ...quiet });
+      notify("Quiet hours saved");
+    } catch (e) { reportError(e); }
   }
 
   // -- triggers --
@@ -602,6 +618,14 @@
     schedules = await invoke("list_schedules");
   }
 
+  async function reloadCollections() {
+    [animations, triggers, profiles, schedules] = await Promise.all([
+      invoke<Animation[]>("list_animations"), invoke<Trigger[]>("list_triggers"),
+      invoke<string[]>("list_profiles"), invoke<Schedule[]>("list_schedules"),
+    ]);
+    await loadIdle();
+  }
+
   // -- config export/import --
   async function exportConfig() {
     try {
@@ -615,18 +639,20 @@
       notify(summary);
       canUndoImport = true;
     } catch (e) { reportError(e); return; }
-    animations = await invoke("list_animations");
-    triggers = await invoke("list_triggers");
-    schedules = await invoke("list_schedules");
-    await loadIdle();
+    cancelRuleEdit();
+    cancelAnimEdit();
+    editingSchedule = null;
+    await reloadCollections();
   }
   async function undoImport() {
     try {
       if (!await confirm("Restore animations, rules, schedules and idle settings from before the last import? Later edits to these items will be lost.")) return;
       await invoke("undo_import");
       canUndoImport = false;
-      animations = await invoke("list_animations"); triggers = await invoke("list_triggers"); schedules = await invoke("list_schedules");
-      await loadIdle();
+      cancelRuleEdit();
+      cancelAnimEdit();
+      editingSchedule = null;
+      await reloadCollections();
       notify("Import undone");
     } catch (e) { reportError(e); }
   }
@@ -712,14 +738,10 @@
       try {
         status = await invoke("get_status");
         candidates = await invoke("list_candidates");
-        animations = await invoke("list_animations");
-        triggers = await invoke("list_triggers");
-        profiles = await invoke("list_profiles");
+        await reloadCollections();
         activeProfile = await invoke("get_active_profile");
-        schedules = await invoke("list_schedules");
-        brightness = await invoke("get_brightness");
+        quiet = await invoke("get_quiet_hours");
         await loadSettings();
-        await loadIdle();
         events = await invoke("recent_events", { limit: 50 });
         active = await invoke("get_active");
         slackSet = await invoke<boolean>("has_secret", { name: "slack_token" }).catch((e) => { reportError(e); return false; });
@@ -752,7 +774,7 @@
       </div>
       <nav aria-label="Sections">
         {#each NAV as item}
-          <button class="nav-row" class:selected={view === item.id} aria-current={view === item.id ? "page" : undefined} onclick={() => (view = item.id)}>
+          <button class="nav-row" class:selected={view === item.id} aria-current={view === item.id ? "page" : undefined} onclick={() => { if (item.id !== "rules") releaseEditorPreview(); view = item.id; }}>
             <span class="nav-dot"></span>
             <span class="nav-label">{item.label}</span>
           </button>
@@ -821,10 +843,10 @@
           <span class="label">ACTIVE TRIGGER</span>
           <div class="active-name">
             <span class="active-dot"></span>
-            <strong>{active.activeName}</strong>
+            <strong>{power ? active.activeName : "Power off"}</strong>
           </div>
           <div class="row between">
-            <span class="mono dim">{Math.round(litFraction * 100)}% · {winningOverlay ? rulePatternFromKey(winningOverlay.key) : "idle"} pattern{winningOverlay?.expiresInMs != null ? ` · ${Math.ceil(winningOverlay.expiresInMs / 1000)}s left` : ""}</span>
+            <span class="mono dim">{Math.round(litFraction * 100)}% · {winningOverlay ? rulePatternFromKey(winningOverlay.key) : !power || active.snoozedUntilMs || active.quietHoursActive ? "off" : "idle"} pattern{winningOverlay?.expiresInMs != null ? ` · ${Math.ceil(winningOverlay.expiresInMs / 1000)}s left` : ""}</span>
             {#if active.snoozedUntilMs}
               <button class="pill-btn" onclick={() => snooze(0)}>End snooze</button>
             {:else}
@@ -836,13 +858,15 @@
         <div class="card">
           <span class="label">WHY IS THE LIGHT DOING THAT?</span>
           <ul class="mini-list">
-            {#if active.overlays.length === 0}
+            {#if !power || active.snoozedUntilMs || (active.quietHoursActive && !winningOverlay)}
+              <li class="dim">Overrides are paused while {!power ? "power is off" : active.snoozedUntilMs ? "snoozed" : "quiet hours are active"}.</li>
+            {:else if active.overlays.length === 0}
               <li><span class="dim">No active overrides — showing the idle animation.</span></li>
             {/if}
             {#each active.overlays as o (o.key)}
               <li>
                 <span class="grow">{#if o.winning}👑 {/if}{o.name}</span>
-                <span class="mono dim">{o.key === "manual" ? "beats all" : `prio ${o.priority}`}{o.expiresInMs != null ? ` · ${Math.ceil(o.expiresInMs / 1000)}s` : ""}</span>
+                <span class="mono dim">{o.key === "preview" ? "preview" : o.key === "manual" ? "manual" : `prio ${o.priority}`}{o.expiresInMs != null ? ` · ${Math.ceil(o.expiresInMs / 1000)}s` : ""}</span>
               </li>
             {/each}
           </ul>
@@ -855,7 +879,11 @@
       <div class="tab">
         <div class="page-head">
           <h1>Rules</h1>
-          <span class="subtitle">Map events to light behavior</span>
+          <label class="row"><span class="label">Active scene</span>
+            <select value={activeProfile} onchange={(e) => changeProfile(e.currentTarget.value)}>
+              {#each profiles as profile}<option value={profile}>{profile}</option>{/each}
+            </select>
+          </label>
         </div>
 
         <div class="section-head">
@@ -892,7 +920,7 @@
                 <span class="color-dot" style="--c:{ruleColor(t)}"></span>
                 <div class="rule-meta grow">
                   <div class="rule-name">{t.name}</div>
-                  <div class="rule-desc dim">on {t.source}/{t.eventType}{t.clearEventType ? ` until ${t.clearEventType}` : ""} → {ruleAnim(t)?.name ?? "?"}</div>
+                  <div class="rule-desc dim">{t.policy.profile === "*" ? "All scenes" : t.policy.profile} · on {t.source}/{t.eventType}{t.clearEventType ? ` until ${t.clearEventType}` : ""} → {ruleAnim(t)?.name ?? "?"}</div>
                 </div>
                 <span class="pattern-pill">{rulePattern(t)}</span>
                 <span class="reorder-buttons">
@@ -1136,6 +1164,20 @@
           </div>
         </div>
 
+        <div class="card">
+          <div class="setting-row">
+            <div><div class="setting-name">Quiet hours</div><div class="setting-desc dim">Pause automatic lighting during these local hours. Manual controls stay available.</div></div>
+            <Toggle checked={quiet.enabled} onchange={() => { quiet.enabled = !quiet.enabled; saveQuietHours(); }} label="Quiet hours" />
+          </div>
+          {#if quiet.enabled}
+            <div class="row wrap">
+              <label class="field">From<input type="time" bind:value={quiet.start} /></label>
+              <label class="field">Until<input type="time" bind:value={quiet.end} /></label>
+              <button disabled={!quiet.start || !quiet.end || quiet.start === quiet.end} onclick={saveQuietHours}>Save times</button>
+            </div>
+          {/if}
+        </div>
+
         <div class="section-head"><h2>Appearance</h2></div>
         <div class="card">
           <div class="setting-row">
@@ -1373,7 +1415,6 @@
   .tab { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
   .page-head { display: flex; align-items: center; justify-content: space-between; }
   h1 { font-size: 22px; font-weight: 700; margin: 0; }
-  .subtitle { font-size: 12px; color: var(--text-dim); }
   .power { display: flex; align-items: center; gap: 10px; }
   .power-label { font-size: 12.5px; color: var(--muted); }
 

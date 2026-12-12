@@ -92,6 +92,9 @@ pub fn list_profiles(state: State<AppState>) -> Vec<String> {
             .map(|t| t.policy.profile)
             .filter(|p| p != "*"),
     );
+    if let Some(active) = state.store.setting("active_profile") {
+        profiles.push(active);
+    }
     profiles.sort();
     profiles.dedup();
     profiles
@@ -151,8 +154,8 @@ pub fn set_quiet_hours(
     start: String,
     end: String,
 ) -> Result<(), String> {
-    if !valid_clock(&start) || !valid_clock(&end) {
-        return Err("quiet hours must use valid HH:MM times".into());
+    if !valid_clock(&start) || !valid_clock(&end) || (enabled && start == end) {
+        return Err("quiet hours must use different, valid HH:MM times".into());
     }
     state
         .store
@@ -309,9 +312,18 @@ pub fn identify(state: State<AppState>) {
         color: [255, 255, 255],
         ..AnimSpec::off()
     };
-    state
-        .triggers
-        .set_manual(white, Some(std::time::Duration::from_millis(1400)));
+    state.triggers.preview(white, true);
+}
+
+#[tauri::command]
+pub fn set_editor_preview(state: State<AppState>, spec: Option<AnimSpec>) -> Result<(), String> {
+    if let Some(spec) = spec {
+        spec.validate()?;
+        state.triggers.preview(spec, false);
+    } else {
+        state.triggers.clear_preview();
+    }
+    Ok(())
 }
 
 /// Minutes of inactivity before the strip dims (0 = never).
@@ -468,9 +480,7 @@ pub fn update_animation(
         .store
         .update_animation(id, &name, &spec, duration_ms)
         .map_err(|e| e.to_string())?;
-    // The edited animation may be the idle animation or feed an active
-    // overlay next time its trigger fires; recompute picks up the former now.
-    state.triggers.recompute();
+    state.triggers.sync_with_store();
     Ok(())
 }
 

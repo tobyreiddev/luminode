@@ -72,7 +72,7 @@ pub struct Trigger {
     pub policy: TriggerPolicy,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerPolicy {
     #[serde(default = "default_profile")]
@@ -1092,7 +1092,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, name, source, event_type, clear_event_type, animation_id,
                     priority, duration_ms, enabled, policy
-             FROM triggers ORDER BY priority DESC, name",
+             FROM triggers ORDER BY priority DESC, name, id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Trigger {
