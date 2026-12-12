@@ -388,7 +388,8 @@ trigger: meeting → Meeting Red until it ends.
 
 Use HTTPS. Luminode reads UTC, IANA time zones and local floating times.
 Simple daily and weekly recurrences support intervals, count or end dates,
-and excluded dates. Complex recurrence selectors such as BYDAY, extra
+excluded dates and individual cancellations or reschedules. Complex
+recurrence selectors such as BYDAY, extra
 RDATE occurrences, unknown time zones, all-day, free and cancelled events
 are skipped.
 
