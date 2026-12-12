@@ -3,14 +3,22 @@
   import { listen, type UnlistenFn } from "@tauri-apps/api/event";
   import { confirm } from "@tauri-apps/plugin-dialog";
   import { onMount, tick } from "svelte";
+  import {
+    COLOR_EFFECTS,
+    EDITOR_EFFECTS,
+    EFFECTS,
+    SPEED_LABELS,
+    TWO_COLOR_EFFECTS,
+    animationDraft,
+    animationSpec,
+    type AnimationDraft,
+  } from "#lib/animation.ts";
   import AnimThumb from "#lib/AnimThumb.svelte";
   import Logo from "#lib/Logo.svelte";
   import Toggle from "#lib/Toggle.svelte";
   import {
     rgbToHex,
-    hexToRgb,
     type ActiveState,
-    type AnimSpec,
     type Animation,
     type AppSettings,
     type BusEvent,
@@ -25,20 +33,6 @@
   } from "#lib/types.ts";
 
   const NUM_LEDS = 33;
-  const EFFECTS = ["off", "solid", "breathe", "rainbow", "chase", "sparkle", "flash", "gradient", "progress", "dual_progress"];
-  // "keyframes" needs its stop editor, so it's only offered where one exists.
-  const EDITOR_EFFECTS = [...EFFECTS, "keyframes"];
-  const TWO_COLOR_EFFECTS = new Set(["flash", "gradient", "progress", "dual_progress"]);
-  const COLOR_EFFECTS = new Set(["solid", "breathe", "chase", "sparkle", "flash", "gradient", "progress", "dual_progress"]);
-  const SPEED_LABELS: Record<string, string> = {
-    breathe: "Breath rate",
-    rainbow: "Scroll speed",
-    chase: "Speed",
-    sparkle: "Twinkle speed",
-    flash: "Blink rate",
-    gradient: "Rotation speed",
-    keyframes: "Loop speed",
-  };
   // Curated palette for the accent picker.
   const RULE_PALETTE = ["#E8A33D", "#5ec8f2", "#4ade80", "#f87171", "#c084fc", "#f472b6"];
 
@@ -115,30 +109,17 @@
   let accent = $state("#E8A33D");
 
   // --- manual control form ---
-  let effect = $state("solid");
-  let colorHex = $state("#0050ff");
-  let color2Hex = $state("#000000");
-  let speed = $state(0.5);
-  let levelPct = $state(100);
-  let progressPct = $state(50);
-  let progress2Pct = $state(50);
+  let manual = $state(animationDraft());
   let brightness = $state(64);
   let manualActive = $derived(active.overlays.some((o) => o.key === "manual"));
   let manualSaveName = $state<string | null>(null);
 
   // --- animation editor ---
   let editingAnimation = $state<{ id: number; name: string } | null>(null);
-  let eaEffect = $state("solid");
-  let eaColorHex = $state("#0050ff");
-  let eaColor2Hex = $state("#000000");
-  let eaSpeed = $state(0.5);
-  let eaLevelPct = $state(100);
-  let eaKeyframes = $state<string[]>([]);
-  let eaDurationS = $state<number | undefined>();
-  let eaProgressPct = $state(0);
-  let eaProgress2Pct = $state(0);
-  let missingStops = $derived(eaEffect === "keyframes" && eaKeyframes.length === 0);
-  let invalidDuration = $derived(eaDurationS != null && (eaDurationS < 0.001 || eaDurationS > 86400));
+  let draft = $state(animationDraft());
+  let durationSeconds = $state<number | undefined>();
+  let missingStops = $derived(draft.effect === "keyframes" && draft.keyframes.length === 0);
+  let invalidDuration = $derived(durationSeconds != null && (durationSeconds < 0.001 || durationSeconds > 86400));
   let editorPreviewActive = $state(false);
 
   // --- trigger + animation editors, expanded inline into their cards ---
@@ -187,22 +168,9 @@
     } catch (e) { reportError(e); }
   }
 
-  function manualSpec(): AnimSpec {
-    return {
-      effect,
-      color: hexToRgb(colorHex),
-      color2: TWO_COLOR_EFFECTS.has(effect) ? hexToRgb(color2Hex) : null,
-      speed,
-      level: levelPct / 100,
-      progress: effect === "progress" || effect === "dual_progress" ? progressPct / 100 : null,
-      progress2: effect === "dual_progress" ? progress2Pct / 100 : null,
-      keyframes: null,
-    };
-  }
-
   async function applyManual() {
     await releaseEditorPreview();
-    await invoke("set_manual", { spec: manualSpec() }).catch(reportError);
+    await invoke("set_manual", { spec: animationSpec(manual) }).catch(reportError);
   }
   async function releaseManual() {
     await invoke("clear_manual").catch(reportError);
@@ -354,54 +322,20 @@
   // -- animations --
   function startEditAnimation(a: Animation | null) {
     releaseEditorPreview(); // drop any preview from the editor we're leaving
-    if (a) {
-      editingAnimation = { id: a.id, name: a.name };
-      eaEffect = a.spec.effect;
-      eaColorHex = rgbToHex(a.spec.color);
-      eaColor2Hex = a.spec.color2 ? rgbToHex(a.spec.color2)
-        : eaEffect === "dual_progress" ? eaColorHex : eaEffect === "progress" ? "#1e1e1e" : "#000000";
-      eaSpeed = a.spec.speed;
-      eaLevelPct = (a.spec.level ?? 1) * 100;
-      eaProgressPct = (a.spec.progress ?? 0) * 100;
-      eaProgress2Pct = (a.spec.progress2 ?? 0) * 100;
-      eaKeyframes = (a.spec.keyframes ?? []).map(rgbToHex);
-      eaDurationS = a.durationMs != null ? a.durationMs / 1000 : undefined;
-    } else {
-      editingAnimation = { id: 0, name: "" };
-      eaEffect = "solid";
-      eaColorHex = "#0050ff";
-      eaColor2Hex = "#000000";
-      eaSpeed = 0.5;
-      eaLevelPct = 100;
-      eaKeyframes = [];
-      eaDurationS = undefined;
-      eaProgressPct = 50;
-      eaProgress2Pct = 50;
-    }
-  }
-  function eaDurationMs(): number | null {
-    return eaDurationS == null ? null : Math.round(eaDurationS * 1000);
-  }
-  function editorSpec(): AnimSpec {
-    return {
-      effect: eaEffect,
-      color: hexToRgb(eaColorHex),
-      color2: TWO_COLOR_EFFECTS.has(eaEffect) ? hexToRgb(eaColor2Hex) : null,
-      speed: eaSpeed,
-      level: eaLevelPct / 100,
-      progress: eaEffect === "progress" || eaEffect === "dual_progress" ? eaProgressPct / 100 : null,
-      progress2: eaEffect === "dual_progress" ? eaProgress2Pct / 100 : null,
-      keyframes: eaEffect === "keyframes" ? eaKeyframes.map(hexToRgb) : null,
-    };
+    editingAnimation = { id: a?.id ?? 0, name: a?.name ?? "" };
+    draft = animationDraft(a?.spec);
+    durationSeconds = a?.durationMs != null ? a.durationMs / 1000 : undefined;
   }
   async function saveAnimationEdit() {
     if (!editingAnimation || !editingAnimation.name.trim()) return;
     try {
-      if (editingAnimation.id === 0) {
-        await invoke("save_animation", { name: editingAnimation.name.trim(), spec: editorSpec(), durationMs: eaDurationMs() });
-      } else {
-        await invoke("update_animation", { id: editingAnimation.id, name: editingAnimation.name.trim(), spec: editorSpec(), durationMs: eaDurationMs() });
-      }
+      const args = {
+        name: editingAnimation.name.trim(),
+        spec: animationSpec(draft),
+        durationMs: durationSeconds == null ? null : Math.round(durationSeconds * 1000),
+      };
+      if (editingAnimation.id === 0) await invoke("save_animation", args);
+      else await invoke("update_animation", { ...args, id: editingAnimation.id });
     } catch (e) {
       reportError(e);
       return;
@@ -414,7 +348,7 @@
   async function tryEditorOnStrip() {
     try {
       editorPreviewActive = true;
-      await invoke("set_editor_preview", { spec: editorSpec() });
+      await invoke("set_editor_preview", { spec: animationSpec(draft) });
     } catch (e) { reportError(e); }
   }
   async function releaseEditorPreview() {
@@ -427,7 +361,7 @@
     const name = manualSaveName?.trim();
     if (!name) return;
     try {
-      await invoke("save_animation", { name, spec: manualSpec(), durationMs: null });
+      await invoke("save_animation", { name, spec: animationSpec(manual), durationMs: null });
     } catch (e) {
       reportError(e);
       return;
@@ -630,6 +564,10 @@
     document.documentElement.dataset.theme = value;
     localStorage.setItem("luminode-theme", value);
   }
+  async function loadIntegrationHealth() {
+    integrationHealth = await invoke("integration_health");
+  }
+
   async function refreshHealth(showNotice = true) {
     try {
       [integrationHealth, hookStatuses] = await Promise.all([
@@ -680,6 +618,11 @@
 
   // -- schedules --
   let editingSchedule = $state<Schedule | null>(null);
+  function editSchedule(schedule: Schedule) {
+    editingSchedule = { ...schedule, animationId: schedule.animationId ?? animations[0]?.id ?? null };
+    focusEditor(".editor");
+  }
+
   function newSchedule(): Schedule {
     return { id: 0, name: "", time: "18:00", action: "emit", eventType: "", animationId: animations[0]?.id ?? 1, enabled: true };
   }
@@ -809,7 +752,7 @@
   onMount(() => {
     const savedTheme = localStorage.getItem("luminode-theme");
     if (savedTheme === "dark" || savedTheme === "light" || savedTheme === "system") applyTheme(savedTheme);
-    const unlisteners: Promise<UnlistenFn>[] = [
+    const subscriptions: Promise<UnlistenFn>[] = [
       listen<boolean>("settings:autostart", (e) => (autostart = e.payload)),
       listen("settings:autostart-error", () => reportError("Could not change launch at login")),
       listen<DeviceStatus>("device:status", (e) => {
@@ -826,7 +769,7 @@
         if (e.payload.source === "time" && e.payload.type === "idle_changed") loadIdle().catch(reportError);
         if (e.payload.source === "time" && e.payload.type === "idle_failed") reportError("Could not set scheduled animation");
         if (e.payload.source === "slack" || e.payload.source === "calendar") {
-          invoke<IntegrationHealth[]>("integration_health").then((value) => (integrationHealth = value)).catch(reportError);
+          loadIntegrationHealth().catch(reportError);
         }
         // Hearing from an agent is the confirmation the config file can't
         // give — refresh so "last event" goes live while you test it.
@@ -835,36 +778,42 @@
         }
       }),
     ];
+    const unlisteners = subscriptions.map((subscription) => subscription.catch(reportError));
+    const healthTimer = setInterval(() => {
+      if (view === "settings" && !document.hidden) loadIntegrationHealth().catch(reportError);
+    }, 15_000);
     const onVisibility = () => invoke("set_preview_visible", { visible: !document.hidden }).catch(reportError);
     document.addEventListener("visibilitychange", onVisibility);
     onVisibility();
-    (async () => {
-      try {
-        status = await invoke("get_status");
-        candidates = await invoke("list_candidates");
-        await reloadCollections();
-        activeProfile = await invoke("get_active_profile");
-        quiet = await invoke("get_quiet_hours");
-        await loadSettings();
-        events = await invoke("recent_events", { limit: 50 });
-        active = await invoke("get_active");
-        slackSet = await invoke<boolean>("has_secret", { name: "slack_token" }).catch((e) => { reportError(e); return false; });
-        calendarSet = await invoke<boolean>("has_secret", { name: "calendar_ics_url" }).catch((e) => { reportError(e); return false; });
-        integrationHealth = await invoke("integration_health");
-        integrationCatalog = await invoke("integration_catalog");
-        hookStatuses = await invoke("hook_status");
-        knownDevices = await invoke("known_devices");
-        firmwareCompatibility = await invoke("firmware_compatibility");
-        canUndoImport = await invoke("can_undo_import");
-      } catch (e) {
-        reportError(`Could not load Luminode: ${e}`);
-      }
-    })();
+    // A keychain or hook error must not block unrelated controls on startup.
+    Promise.all([
+      invoke<DeviceStatus>("get_status").then((v) => (status = v)),
+      invoke<PortCandidate[]>("list_candidates").then((v) => (candidates = v)),
+      reloadCollections(),
+      invoke<string>("get_active_profile").then((v) => (activeProfile = v)),
+      invoke<typeof quiet>("get_quiet_hours").then((v) => (quiet = v)),
+      loadSettings(),
+      invoke<BusEvent[]>("recent_events", { limit: 50 }).then((history) => {
+        // The live listener may already have received part of this history.
+        const firstLive = events.at(-1);
+        events = [...events, ...history.filter((ev) => !firstLive || ev.ts < firstLive.ts)].slice(0, 100);
+      }),
+      invoke<ActiveState>("get_active").then((v) => (active = v)),
+      invoke<boolean>("has_secret", { name: "slack_token" }).then((v) => (slackSet = v)),
+      invoke<boolean>("has_secret", { name: "calendar_ics_url" }).then((v) => (calendarSet = v)),
+      loadIntegrationHealth(),
+      invoke<IntegrationDescriptor[]>("integration_catalog").then((v) => (integrationCatalog = v)),
+      invoke<HookStatus[]>("hook_status").then((v) => (hookStatuses = v)),
+      invoke<KnownDevice[]>("known_devices").then((v) => (knownDevices = v)),
+      invoke<typeof firmwareCompatibility>("firmware_compatibility").then((v) => (firmwareCompatibility = v)),
+      invoke<boolean>("can_undo_import").then((v) => (canUndoImport = v)),
+    ]).catch(reportError);
     return () => {
+      clearInterval(healthTimer);
       if (toastTimer) clearTimeout(toastTimer);
       document.removeEventListener("visibilitychange", onVisibility);
       invoke("set_preview_visible", { visible: false });
-      unlisteners.forEach((p) => p.then((un) => un()));
+      unlisteners.forEach((p) => p.then((un) => un?.()));
     };
   });
 </script>
@@ -1004,11 +953,11 @@
           {#if editingTrigger}
             <label class="field"><span class="label">Name</span><input bind:value={editingTrigger.name} placeholder="rule name…" /></label>
             <label class="field"><span class="label">Animation</span><select bind:value={editingTrigger.animationId}>{#each animations as a (a.id)}<option value={a.id}>{a.name}</option>{/each}</select></label>
-            <div class="field"><span class="label">On event</span><div class="row"><input class="narrow" placeholder="source" list="known-sources" bind:value={editingTrigger.source} /><input class="narrow" placeholder="type" bind:value={editingTrigger.eventType} /></div></div>
+            <div class="field"><span class="label">On event</span><div class="row"><input class="narrow" aria-label="Event source" placeholder="source" list="known-sources" bind:value={editingTrigger.source} /><input class="narrow" aria-label="Event type" placeholder="type" bind:value={editingTrigger.eventType} /></div></div>
             <label class="field"><span class="label">Clear on</span><input placeholder="event type (optional)" bind:value={editingTrigger.clearEventType} /></label>
             <label class="field"><span class="label">Hold (s)</span><input class="narrow" type="number" placeholder="animation default" value={editingTrigger.durationMs != null ? editingTrigger.durationMs / 1000 : ""} step="0.001" max="86400" onchange={(e) => { const v = e.currentTarget.value; editingTrigger!.durationMs = v === "" ? null : Math.round(parseFloat(v) * 1000); }} /></label>
             <label class="field"><span class="label">Scene</span><input list="profiles" bind:value={editingTrigger.policy.profile} /><small class="dim">Use * for every scene</small></label>
-            <div class="field"><span class="label">Payload condition</span><div class="row"><input placeholder="status or user.name" bind:value={editingTrigger.policy.payloadPath} /><input placeholder="expected JSON/value" bind:value={conditionValue} /></div></div>
+            <div class="field"><span class="label">Payload condition</span><div class="row"><input aria-label="Payload path" placeholder="status or user.name" bind:value={editingTrigger.policy.payloadPath} /><input aria-label="Expected value" placeholder="expected JSON/value" bind:value={conditionValue} /></div></div>
             <label class="field"><span class="label">Cooldown (s)</span><input class="narrow" type="number" min="0" value={editingTrigger.policy.cooldownMs != null ? editingTrigger.policy.cooldownMs / 1000 : ""} step="0.001" max="86400" onchange={(e) => { const v = e.currentTarget.value; editingTrigger!.policy.cooldownMs = v ? Math.round(Number(v) * 1000) : null; }} /></label>
             <div class="row"><button class="primary" disabled={updatingRules || !editingTrigger.name.trim() || !editingTrigger.eventType.trim() || !editingTrigger.source.trim()} onclick={saveTrigger}>Save rule</button><button onclick={cancelRuleEdit}>Cancel</button>{#if editingTrigger.id !== 0}<button class="link danger" disabled={updatingRules} onclick={() => deleteTrigger(editingTrigger!.id)}>Delete</button>{/if}</div>
           {/if}
@@ -1068,35 +1017,39 @@
         <div class="section-head"><h2>Animations</h2><button class="pill-btn" onclick={addAnimation}>+ New</button></div>
         <p class="hint">Expand an animation to configure it.</p>
 
+        {#snippet effectFields(form: AnimationDraft, withStops: boolean)}
+          <label class="field"><span class="label">Effect</span><select bind:value={form.effect}>{#each (withStops ? EDITOR_EFFECTS : EFFECTS) as e}<option value={e}>{e}</option>{/each}</select></label>
+          {#if form.effect === "keyframes"}
+            <div class="field"><span class="label">Stops</span>
+              <div class="row wrap">
+                {#each form.keyframes as _, i}
+                  <span class="stop"><input type="color" aria-label={"Stop " + (i + 1)} bind:value={form.keyframes[i]} /><button class="link" aria-label={"Remove stop " + (i + 1)} onclick={() => (form.keyframes = form.keyframes.filter((_, j) => j !== i))}>✕</button></span>
+                {/each}
+                <button disabled={form.keyframes.length >= 16} onclick={() => (form.keyframes = [...form.keyframes, form.keyframes.at(-1) ?? "#ff4000"])}>+ stop</button>
+              </div>
+            </div>
+          {:else if COLOR_EFFECTS.has(form.effect)}
+            <div class="field"><span class="label">Color</span><div class="row"><input type="color" aria-label="Primary color" bind:value={form.color} />{#if TWO_COLOR_EFFECTS.has(form.effect)}<span class="dim">2nd</span><input type="color" aria-label="Secondary color" bind:value={form.color2} />{/if}</div></div>
+          {/if}
+          {#if form.effect in SPEED_LABELS}
+            <label class="field"><span class="label">{SPEED_LABELS[form.effect]}</span><input class="slider" type="range" min="0" max="1" step="0.05" bind:value={form.speed} style="--fill:{pct(form.speed, 1)}%" /></label>
+          {/if}
+          {#if form.effect !== "off"}
+            <label class="field"><span class="label">Brightness</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={form.levelPct} style="--fill:{pct(form.levelPct, 100)}%" /><span class="value">{Math.round(form.levelPct)}%</span></label>
+          {/if}
+          {#if form.effect === "progress" || form.effect === "dual_progress"}
+            <label class="field"><span class="label">{form.effect === "dual_progress" ? "Left %" : "Fill %"}</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={form.progressPct} style="--fill:{form.progressPct}%" /><span class="value">{Math.round(form.progressPct)}%</span></label>
+          {/if}
+          {#if form.effect === "dual_progress"}
+            <label class="field"><span class="label">Right %</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={form.progress2Pct} style="--fill:{form.progress2Pct}%" /><span class="value">{Math.round(form.progress2Pct)}%</span></label>
+          {/if}
+        {/snippet}
+
         {#snippet animEditor()}
           {#if editingAnimation}
             <label class="field"><span class="label">Name</span><input bind:value={editingAnimation.name} placeholder="animation name…" /></label>
-            <label class="field"><span class="label">Effect</span><select bind:value={eaEffect}>{#each EDITOR_EFFECTS as e}<option value={e}>{e}</option>{/each}</select></label>
-            {#if eaEffect === "keyframes"}
-              <div class="field"><span class="label">Stops</span>
-                <div class="row wrap">
-                  {#each eaKeyframes as _, i}
-                    <span class="stop"><input type="color" bind:value={eaKeyframes[i]} /><button class="link" onclick={() => (eaKeyframes = eaKeyframes.filter((_, j) => j !== i))}>✕</button></span>
-                  {/each}
-                  <button disabled={eaKeyframes.length >= 16} onclick={() => (eaKeyframes = [...eaKeyframes, eaKeyframes.at(-1) ?? "#ff4000"])}>+ stop</button>
-                </div>
-              </div>
-            {:else if COLOR_EFFECTS.has(eaEffect)}
-              <div class="field"><span class="label">Color</span><div class="row"><input type="color" bind:value={eaColorHex} />{#if TWO_COLOR_EFFECTS.has(eaEffect)}<span class="dim">2nd</span><input type="color" bind:value={eaColor2Hex} />{/if}</div></div>
-            {/if}
-            {#if eaEffect in SPEED_LABELS}
-              <label class="field"><span class="label">{SPEED_LABELS[eaEffect]}</span><input class="slider" type="range" min="0" max="1" step="0.05" bind:value={eaSpeed} style="--fill:{pct(eaSpeed, 1)}%" /></label>
-            {/if}
-            {#if eaEffect !== "off"}
-              <label class="field"><span class="label">Brightness</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={eaLevelPct} style="--fill:{pct(eaLevelPct, 100)}%" /><span class="value">{Math.round(eaLevelPct)}%</span></label>
-            {/if}
-            {#if eaEffect === "progress" || eaEffect === "dual_progress"}
-              <label class="field"><span class="label">{eaEffect === "dual_progress" ? "Left %" : "Fill %"}</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={eaProgressPct} style="--fill:{eaProgressPct}%" /><span class="value">{Math.round(eaProgressPct)}%</span></label>
-            {/if}
-            {#if eaEffect === "dual_progress"}
-              <label class="field"><span class="label">Right %</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={eaProgress2Pct} style="--fill:{eaProgress2Pct}%" /><span class="value">{Math.round(eaProgress2Pct)}%</span></label>
-            {/if}
-            <label class="field"><span class="label">Length (s)</span><input class="narrow" type="number" min="0.001" max="86400" step="0.001" placeholder="forever" bind:value={eaDurationS} /></label>
+            {@render effectFields(draft, true)}
+            <label class="field"><span class="label">Length (s)</span><input class="narrow" type="number" min="0.001" max="86400" step="0.001" placeholder="forever" bind:value={durationSeconds} /></label>
             {#if invalidDuration}<small role="alert">Enter 0.001 to 86400 seconds or leave blank for forever.</small>{/if}
             <div class="row"><button class="primary" onclick={saveAnimationEdit} disabled={!editingAnimation.name.trim() || missingStops || invalidDuration}>Save</button><button disabled={missingStops} onclick={tryEditorOnStrip}>Try on strip</button><button onclick={cancelAnimEdit}>Cancel</button></div>
           {/if}
@@ -1127,23 +1080,8 @@
         </div>
 
         <div class="section-head"><h2>Manual control</h2>{#if manualActive}<button class="pill-btn" onclick={releaseManual}>Release</button>{/if}</div>
-        <div class="card">
-          <label class="field"><span class="label">Effect</span><select bind:value={effect}>{#each EFFECTS as e}<option value={e}>{e}</option>{/each}</select></label>
-          {#if COLOR_EFFECTS.has(effect)}
-            <div class="field"><span class="label">Color</span><div class="row"><input type="color" bind:value={colorHex} />{#if TWO_COLOR_EFFECTS.has(effect)}<span class="dim">2nd</span><input type="color" bind:value={color2Hex} />{/if}</div></div>
-          {/if}
-          {#if effect in SPEED_LABELS}
-            <label class="field"><span class="label">{SPEED_LABELS[effect]}</span><input class="slider" type="range" min="0" max="1" step="0.05" bind:value={speed} style="--fill:{pct(speed, 1)}%" /></label>
-          {/if}
-          {#if effect !== "off"}
-            <label class="field"><span class="label">Brightness</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={levelPct} style="--fill:{pct(levelPct, 100)}%" /><span class="value">{levelPct}%</span></label>
-          {/if}
-          {#if effect === "progress" || effect === "dual_progress"}
-            <label class="field"><span class="label">{effect === "dual_progress" ? "Left %" : "Fill %"}</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={progressPct} style="--fill:{pct(progressPct, 100)}%" /><span class="value">{progressPct}%</span></label>
-          {/if}
-          {#if effect === "dual_progress"}
-            <label class="field"><span class="label">Right %</span><input class="slider" type="range" min="0" max="100" step="1" bind:value={progress2Pct} style="--fill:{pct(progress2Pct, 100)}%" /><span class="value">{progress2Pct}%</span></label>
-          {/if}
+        <div class="card" role="group" aria-label="Manual control">
+          {@render effectFields(manual, false)}
           <div class="row">
             <button class="primary" onclick={applyManual}>Apply</button>
             {#if manualSaveName === null}
@@ -1158,7 +1096,7 @@
         </div>
 
         <!-- Schedules fold in below rules. -->
-        <div class="section-head"><h2>Schedules</h2><button class="pill-btn" onclick={() => { editingSchedule = newSchedule(); focusEditor(".editor"); }}>+ Add</button></div>
+        <div class="section-head"><h2>Schedules</h2><button class="pill-btn" onclick={() => editSchedule(newSchedule())}>+ Add</button></div>
         <div class="card">
           {#if schedules.length === 0 && !editingSchedule}
             <p class="hint">Daily clock actions: emit a time/* event (pair with a rule), or swap the idle animation at a set time.</p>
@@ -1168,7 +1106,7 @@
               <li class:disabled={!s.enabled}>
                 <span class="grow"><strong>{s.name}</strong> <small class="dim">at {s.time} → {#if s.action === "emit"}emit time/{s.eventType}{:else}idle = {animations.find((a) => a.id === s.animationId)?.name ?? "?"}{/if}</small></span>
                 <Toggle size="sm" checked={s.enabled} onchange={() => toggleSchedule(s)} label={`Enable ${s.name}`} />
-                <button class="link" onclick={() => { editingSchedule = { ...s }; focusEditor(".editor"); }}>Edit</button>
+                <button class="link" onclick={() => editSchedule(s)}>Edit</button>
                 <button class="link danger" onclick={() => deleteSchedule(s.id)}>✕</button>
               </li>
             {/each}
@@ -1178,7 +1116,7 @@
           <div class="card editor">
             <h3>{editingSchedule.id === 0 ? "New schedule" : "Edit schedule"}</h3>
             <label class="field"><span class="label">Name</span><input bind:value={editingSchedule.name} /></label>
-            <div class="field"><span class="label">At</span><div class="row"><input type="time" bind:value={editingSchedule.time} /><select bind:value={editingSchedule.action}><option value="emit">emit an event</option><option value="idle">swap idle animation</option></select></div></div>
+            <div class="field"><span class="label">At</span><div class="row"><input type="time" aria-label="Schedule time" bind:value={editingSchedule.time} /><select aria-label="Schedule action" bind:value={editingSchedule.action}><option value="emit">emit an event</option><option value="idle">swap idle animation</option></select></div></div>
             {#if editingSchedule.action === "emit"}
               <label class="field"><span class="label">Event type</span><input class="narrow" placeholder="evening" bind:value={editingSchedule.eventType} /></label>
             {:else}
@@ -1387,7 +1325,7 @@
 
         <details class="card advanced">
           <summary>Advanced — simulate &amp; event log</summary>
-          <div class="field"><span class="label">Simulate</span><div class="row"><input class="narrow" placeholder="source" bind:value={simSource} /><input class="narrow" placeholder="type" bind:value={simType} /><input placeholder={'payload JSON (e.g. {"percent": 60})'} bind:value={simPayload} /><button onclick={simulate}>Fire</button></div></div>
+          <div class="field"><span class="label">Simulate</span><div class="row"><input class="narrow" aria-label="Event source" placeholder="source" bind:value={simSource} /><input class="narrow" aria-label="Event type" placeholder="type" bind:value={simType} /><input aria-label="Payload JSON" placeholder={'payload JSON (e.g. {"percent": 60})'} bind:value={simPayload} /><button onclick={simulate}>Fire</button></div></div>
           <div class="section-head"><h3>Event log</h3><button class="link" onclick={clearHistory} disabled={events.length === 0}>Clear</button></div>
           <ul class="mini-list log">
             {#each events as ev}
