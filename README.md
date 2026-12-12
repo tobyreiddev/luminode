@@ -201,12 +201,12 @@ bootloader — the app talks to the sketch-mode port, which works.
 
 A related quirk: after the host closes and reopens the sketch-mode port
 (e.g. the app restarts), the board sometimes goes **mute** — the port node
-exists and writes succeed, but nothing ever comes back. The device manager
-handles this itself: after 3 consecutive failed probes it performs the
-1200 bps reset touch (once per port per run), the board re-enumerates, and
-the next probe connects. You'll see a `device/usb_reset` event in the log
-when this fires. If you're ever debugging by hand, the same remedy is
-`stty -f /dev/cu.usbmodemXXXX 1200` and wait ~10 s.
+exists and writes succeed, but nothing ever comes back. After three failed
+probes the app attempts a 1200 bps reset only if the board's USB serial
+number matches the saved one. It logs `device/usb_reset` and waits for a
+successful connection before trying another reset. For boards without a
+serial number, unplug and reconnect the board yourself. Another device
+could have taken the same port.
 
 ## Using it
 

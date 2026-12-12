@@ -15,8 +15,9 @@
 
 #include <ArduinoJson.h>
 #include <FastLED.h>
+#include "serial_input.h"
 
-#define FW_VERSION "0.4.0"
+#define FW_VERSION "0.4.1"
 #define PROTO_VERSION 4
 #define NUM_LEDS 33
 #define DATA_PIN 5
@@ -52,10 +53,6 @@
 // fires once per silence episode.
 #define CDC_STALL_MS 8000UL
 
-// Serial input line buffer. The largest command is a frame:
-// {"cmd":"frame","px":"<198 hex chars>"}\n  ≈ 222 bytes.
-#define LINE_BUF_SIZE 240
-
 // Keyframe effect: max color stops (RAM: 3 bytes each).
 #define MAX_KEYFRAMES 16
 
@@ -68,8 +65,7 @@
 // place. ~99 bytes for the extra buffer, well within the 32U4's 2.5KB RAM.
 CRGB leds[NUM_LEDS];
 CRGB out[NUM_LEDS];
-char lineBuf[LINE_BUF_SIZE];
-uint8_t lineLen = 0;
+SerialInput input;
 
 // Proto 4: persistent device calibration (the `calibrate` command). Per-
 // channel gain is a white-balance trim (the app's R/G/B sliders); `reversed`
@@ -258,26 +254,18 @@ void readSerial() {
     lastRxMs = millis();
     hostSpoke = true;
     cdcCycled = false;  // healthy traffic re-arms the self-heal
-    if (c == '\n') {
-      lineBuf[lineLen] = '\0';
-      if (lineLen > 0) handleLine();
-      lineLen = 0;
-    } else if (c != '\r') {
-      if (lineLen < LINE_BUF_SIZE - 1) {
-        lineBuf[lineLen++] = c;
-      } else {
-        // Overlong line: discard until the next newline.
-        lineLen = 0;
-        sendErr(F("line too long"));
-        while (Serial.available() > 0 && Serial.read() != '\n') {}
-      }
+    switch (input.push(c)) {
+      case SerialInput::READY: handleLine(); break;
+      case SerialInput::TOO_LONG: sendErr(F("line too long")); break;
+      case SerialInput::INVALID: sendErr(F("bad json")); break;
+      case SerialInput::MORE: break;
     }
   }
 }
 
 void handleLine() {
   StaticJsonDocument<384> doc;
-  DeserializationError err = deserializeJson(doc, lineBuf);
+  DeserializationError err = deserializeJson(doc, input.line);
   if (err) {
     sendErr(F("bad json"));
     return;
@@ -338,7 +326,7 @@ void handleLine() {
 // array — a 33-element nested array would not fit in the 32U4's 2.5KB RAM
 // once ArduinoJson expands it.
 void handleFrame(const char* px) {
-  if (px == nullptr || strlen(px) != NUM_LEDS * 6) {
+  if (px == nullptr || strlen(px) != NUM_LEDS * 6 || !validHex(px)) {
     sendErr(F("bad frame"));
     return;
   }
@@ -380,7 +368,7 @@ void handleEffect(JsonDocument& doc) {
   const char* kf = doc["kf"];
   if (kf != nullptr) {
     size_t len = strlen(kf);
-    if (len == 0 || len % 6 != 0 || len / 6 > MAX_KEYFRAMES) {
+    if (len == 0 || len % 6 != 0 || len / 6 > MAX_KEYFRAMES || !validHex(kf)) {
       sendErr(F("bad kf"));
       return;
     }

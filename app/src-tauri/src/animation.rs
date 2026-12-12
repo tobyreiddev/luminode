@@ -279,12 +279,12 @@ impl EngineShared {
 
     pub fn set_brightness(&self, value: u8) {
         self.brightness.store(value, Ordering::Relaxed);
-        self.brightness_gen.fetch_add(1, Ordering::Relaxed);
+        self.brightness_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_power(&self, on: bool) {
         if self.power.swap(on, Ordering::Relaxed) != on {
-            self.brightness_gen.fetch_add(1, Ordering::Relaxed);
+            self.brightness_gen.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -296,7 +296,7 @@ impl EngineShared {
     /// a real change, so the 250ms recompute can call it every tick cheaply.
     pub fn set_idle_scale(&self, scale: u8) {
         if self.idle_scale.swap(scale, Ordering::Relaxed) != scale {
-            self.brightness_gen.fetch_add(1, Ordering::Relaxed);
+            self.brightness_gen.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -384,7 +384,7 @@ fn run(
             let guard = shared.spec.lock().unwrap();
             guard.clone()
         };
-        let epoch = shared.connection_epoch.load(Ordering::Relaxed);
+        let epoch = shared.connection_epoch.load(Ordering::Acquire);
         let t_ms = start.elapsed().as_millis() as u64;
 
         if generation != last_seen_gen {
@@ -432,7 +432,7 @@ fn run(
         // orientation itself (proto ≥4), so the preview mirrors that here to
         // stay faithful; power-off blacks it out like the darkened strip.
         if tick_count.is_multiple_of(3) {
-            let display = if shared.power.load(Ordering::Relaxed) {
+            let display = if shared.effective_brightness() > 0 {
                 apply_calibration(&frame, &shared.current_calibration())
             } else {
                 vec![[0, 0, 0]; NUM_LEDS]
@@ -454,7 +454,7 @@ fn run(
             // software replug) resets it — re-send it too.
             last_sent_calibration_gen = 0;
         }
-        let brightness_gen = shared.brightness_gen.load(Ordering::Relaxed);
+        let brightness_gen = shared.brightness_gen.load(Ordering::Acquire);
         if brightness_gen != last_sent_brightness_gen {
             let value = shared.effective_brightness();
             if device_tx.try_send(DeviceMsg::Brightness(value)).is_ok() {
@@ -479,6 +479,7 @@ fn run(
         if spec.is_firmware_native(proto) {
             // Hand the effect to the firmware once and stop talking
             // (survives app hangs, no serial traffic in steady state).
+            last_sent_frame = None;
             if !effect_synced {
                 if device_tx.try_send(DeviceMsg::Effect(spec.clone())).is_ok() {
                     effect_synced = true;
@@ -608,6 +609,9 @@ fn phase(t_ms: u64, speed: f32) -> f32 {
 
 pub fn render(spec: &AnimSpec, t_ms: u64, n: usize) -> Vec<[u8; 3]> {
     let mut frame = vec![[0u8, 0, 0]; n];
+    if n == 0 {
+        return frame;
+    }
     let ph = phase(t_ms, spec.speed);
 
     match spec.effect.as_str() {
@@ -624,7 +628,7 @@ pub fn render(spec: &AnimSpec, t_ms: u64, n: usize) -> Vec<[u8; 3]> {
         }
         "chase" => {
             let head = (ph * n as f32) as usize % n;
-            for t in 0..5usize {
+            for t in 0..5.min(n) {
                 let idx = (head + n - t) % n;
                 frame[idx] = scale(spec.color, 1.0 - t as f32 * 0.22);
             }
@@ -985,6 +989,19 @@ mod tests {
                 ..AnimSpec::default()
             };
             assert_eq!(render(&spec, 1234, 33).len(), 33, "{effect}");
+        }
+    }
+
+    #[test]
+    fn chase_handles_short_strips_without_wrapping_over_the_head() {
+        let spec = AnimSpec {
+            effect: "chase".into(),
+            color: [255; 3],
+            ..AnimSpec::off()
+        };
+        assert!(render(&spec, 0, 0).is_empty());
+        for size in 1..5 {
+            assert_eq!(render(&spec, 0, size)[0], spec.color);
         }
     }
 }
