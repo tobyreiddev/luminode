@@ -66,7 +66,7 @@ impl EventProgress {
 
 #[derive(Clone)]
 struct Overlay {
-    rule: Option<Trigger>,
+    rule_id: Option<i64>,
     event_progress: EventProgress,
     key: String,
     name: String,
@@ -121,7 +121,14 @@ pub struct TriggerEngine {
 struct Inner {
     overlays: Vec<Overlay>,
     snooze_until: Option<Instant>,
-    last_fired: HashMap<i64, Instant>,
+    last_fired: HashMap<i64, LastFire>,
+}
+
+// A cooldown can outlive the overlay that started it. Keep the match
+// criteria until both the overlay and its cooldown have been reconciled.
+struct LastFire {
+    at: Instant,
+    rule: Trigger,
 }
 
 impl TriggerEngine {
@@ -176,17 +183,13 @@ impl TriggerEngine {
     /// Emitting a synthetic opposite event could activate unrelated rules.
     pub fn clear_source(&self, source: &str) {
         let mut inner = self.inner.lock().unwrap();
-        inner
-            .overlays
-            .retain(|o| o.rule.as_ref().is_none_or(|t| t.source != source));
-        for trigger in self
-            .store
-            .list_triggers()
-            .iter()
-            .filter(|t| t.source == source)
-        {
-            inner.last_fired.remove(&trigger.id);
-        }
+        let Inner {
+            overlays,
+            last_fired,
+            ..
+        } = &mut *inner;
+        last_fired.retain(|_, fire| fire.rule.source != source);
+        overlays.retain(|o| o.rule_id.is_none_or(|id| last_fired.contains_key(&id)));
         drop(inner);
         self.recompute();
     }
@@ -255,15 +258,16 @@ impl TriggerEngine {
                 inner
                     .last_fired
                     .get(&trigger.id)
-                    .is_some_and(|last| last.elapsed() < Duration::from_millis(ms.max(0) as u64))
+                    .is_some_and(|last| last.at.elapsed() < Duration::from_millis(ms.max(0) as u64))
             }) {
                 continue;
             }
             let Some(animation) = self.store.animation(trigger.animation_id) else {
                 continue;
             };
+            let at = Instant::now();
             let overlay = Overlay {
-                rule: Some(trigger.clone()),
+                rule_id: Some(trigger.id),
                 event_progress,
                 key: format!("trigger:{}", trigger.id),
                 name: trigger.name.clone(),
@@ -276,12 +280,18 @@ impl TriggerEngine {
                 expires_at: trigger
                     .duration_ms
                     .or(animation.duration_ms)
-                    .map(|ms| Instant::now() + Duration::from_millis(ms.max(0) as u64)),
+                    .map(|ms| at + Duration::from_millis(ms.max(0) as u64)),
             };
             // Re-fire replaces (refreshing expiry) instead of stacking.
             inner.overlays.retain(|o| o.key != overlay.key);
             inner.overlays.push(overlay);
-            inner.last_fired.insert(trigger.id, Instant::now());
+            inner.last_fired.insert(
+                trigger.id,
+                LastFire {
+                    at,
+                    rule: trigger.clone(),
+                },
+            );
         }
         drop(inner);
         self.recompute();
@@ -311,7 +321,7 @@ impl TriggerEngine {
             .overlays
             .retain(|o| o.key != key && o.key != "preview");
         inner.overlays.push(Overlay {
-            rule: None,
+            rule_id: None,
             event_progress: EventProgress::default(),
             key: key.into(),
             name: name.into(),
@@ -373,40 +383,38 @@ impl TriggerEngine {
             last_fired,
             ..
         } = &mut *inner;
-        last_fired.retain(|id, _| by_id.get(id).is_some_and(|t| t.enabled));
+        // A rename or cooldown edit leaves the firing time intact. A different
+        // match starts fresh, including after a clear event or expiry.
+        last_fired.retain(|id, fire| {
+            let previous = &fire.rule;
+            by_id.get(id).is_some_and(|t| {
+                t.enabled
+                    && (t.policy.profile == "*" || t.policy.profile == active_profile)
+                    && t.source == previous.source
+                    && t.event_type == previous.event_type
+                    && t.clear_event_type == previous.clear_event_type
+                    && t.policy.profile == previous.policy.profile
+                    && t.policy.payload_path == previous.policy.payload_path
+                    && t.policy.payload_equals == previous.policy.payload_equals
+            })
+        });
         overlays.retain_mut(|o| {
-            let Some(previous) = &o.rule else {
+            let Some(id) = o.rule_id else {
                 return true;
             };
-            let Some(t) = by_id.get(&previous.id).copied() else {
+            let (Some(t), Some(fire)) = (by_id.get(&id), last_fired.get(&id)) else {
                 return false;
             };
-            // Cooldown only gates future events. Keep the current overlay and
-            // its original firing time when the match criteria are unchanged.
-            if !t.enabled
-                || (t.policy.profile != "*" && t.policy.profile != active_profile)
-                || t.source != previous.source
-                || t.event_type != previous.event_type
-                || t.clear_event_type != previous.clear_event_type
-                || t.policy.profile != previous.policy.profile
-                || t.policy.payload_path != previous.policy.payload_path
-                || t.policy.payload_equals != previous.policy.payload_equals
-            {
-                last_fired.remove(&t.id);
-                return false;
-            }
             let Some(animation) = self.store.animation(t.animation_id) else {
                 return false;
             };
             o.spec = o.event_progress.apply(animation.spec);
             o.priority = t.priority;
             o.name.clone_from(&t.name);
-            o.rule = Some(t.clone());
-            o.expires_at = t.duration_ms.or(animation.duration_ms).and_then(|ms| {
-                last_fired
-                    .get(&t.id)
-                    .map(|start| *start + Duration::from_millis(ms.max(0) as u64))
-            });
+            o.expires_at = t
+                .duration_ms
+                .or(animation.duration_ms)
+                .map(|ms| fire.at + Duration::from_millis(ms.max(0) as u64));
             true
         });
         drop(inner);
@@ -463,15 +471,10 @@ impl TriggerEngine {
             a.priority
                 .cmp(&b.priority)
                 .then_with(|| b.name.cmp(&a.name))
-                .then_with(|| {
-                    b.rule
-                        .as_ref()
-                        .map(|t| t.id)
-                        .cmp(&a.rule.as_ref().map(|t| t.id))
-                })
+                .then_with(|| b.rule_id.cmp(&a.rule_id))
         });
         let quiet = quiet_hours_active(&self.store);
-        let quiet_suppresses = quiet && winner.is_none_or(|o| o.rule.is_some());
+        let quiet_suppresses = quiet && winner.is_none_or(|o| o.rule_id.is_some());
 
         let (active_name, spec) = if snoozed {
             ("Snoozed".to_string(), AnimSpec::off())
@@ -729,6 +732,34 @@ mod tests {
     }
 
     #[test]
+    fn a_cleared_rule_does_not_carry_cooldown_to_a_different_event() {
+        let e = engine();
+        let mut rule = e
+            .store
+            .list_triggers()
+            .into_iter()
+            .find(|t| t.event_type == "call_started")
+            .unwrap();
+        rule.policy.cooldown_ms = Some(60_000);
+        e.store.save_trigger(&rule).unwrap();
+        let fire = |kind| e.on_event(&Event::new("system", kind, serde_json::Value::Null));
+        fire("call_started");
+        assert_eq!(e.recompute().active_name, rule.name);
+        fire("call_ended");
+        rule.name = "Renamed".into();
+        e.store.save_trigger(&rule).unwrap();
+        e.sync_with_store();
+        fire("call_started");
+        assert!(e.recompute().overlays.is_empty());
+
+        rule.event_type = "new_event".into();
+        e.store.save_trigger(&rule).unwrap();
+        e.sync_with_store();
+        fire("new_event");
+        assert_eq!(e.recompute().active_name, rule.name);
+    }
+
+    #[test]
     fn cooldown_edits_keep_an_active_call_and_its_original_fire_time() {
         let e = engine();
         let mut rule = e
@@ -739,12 +770,12 @@ mod tests {
             .unwrap();
         let start = Event::new("system", "call_started", serde_json::json!({}));
         e.on_event(&start);
-        let fired = e.inner.lock().unwrap().last_fired[&rule.id];
+        let fired = e.inner.lock().unwrap().last_fired[&rule.id].at;
         rule.policy.cooldown_ms = Some(60_000);
         e.store.save_trigger(&rule).unwrap();
         e.sync_with_store();
         assert_eq!(e.recompute().active_name, rule.name);
-        assert_eq!(e.inner.lock().unwrap().last_fired[&rule.id], fired);
+        assert_eq!(e.inner.lock().unwrap().last_fired[&rule.id].at, fired);
 
         e.on_event(&Event::new("system", "call_ended", serde_json::json!({})));
         assert!(e.recompute().overlays.is_empty());

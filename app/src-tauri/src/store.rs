@@ -163,7 +163,115 @@ pub struct ImportBundle {
     pub idle_mode: Option<String>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigFile {
+    pub version: u32,
+    #[serde(flatten)]
+    pub bundle: ImportBundle,
+}
+
+pub const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+
+impl ConfigFile {
+    // Use the same snapshot for export and for checking pending writes.
+    fn load(conn: &Connection) -> rusqlite::Result<Self> {
+        let setting = |key: &str| -> rusqlite::Result<Option<String>> {
+            conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()
+        };
+        let animations = Store::read_animations(conn)?;
+        let name_of = |id: i64| {
+            animations
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.name.clone())
+        };
+        let file = ConfigFile {
+            version: 1,
+            bundle: ImportBundle {
+                animations: animations
+                    .iter()
+                    .map(|a| ImportAnimation {
+                        name: a.name.clone(),
+                        spec: a.spec.clone(),
+                        builtin: a.builtin,
+                        duration_ms: a.duration_ms,
+                    })
+                    .collect(),
+                triggers: Store::read_triggers(conn)?
+                    .into_iter()
+                    .map(|t| {
+                        Ok(ImportTrigger {
+                            animation: name_of(t.animation_id)
+                                .ok_or(rusqlite::Error::QueryReturnedNoRows)?,
+                            name: t.name,
+                            source: t.source,
+                            event_type: t.event_type,
+                            clear_event_type: t.clear_event_type,
+                            priority: t.priority,
+                            duration_ms: t.duration_ms,
+                            enabled: t.enabled,
+                            policy: t.policy,
+                        })
+                    })
+                    .collect::<rusqlite::Result<_>>()?,
+                schedules: Store::read_schedules(conn)?
+                    .into_iter()
+                    .map(|s| ImportSchedule {
+                        animation: s.animation_id.and_then(name_of),
+                        name: s.name,
+                        time: s.time,
+                        action: s.action,
+                        event_type: s.event_type,
+                        enabled: s.enabled,
+                    })
+                    .collect(),
+                idle_animation: setting("idle_animation_id")?
+                    .and_then(|v| v.parse().ok())
+                    .and_then(name_of),
+                idle_mode: setting("idle_mode")?,
+            },
+        };
+        Ok(file)
+    }
+
+    pub fn json(&self) -> rusqlite::Result<String> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if json.len() <= MAX_CONFIG_BYTES as usize {
+            return Ok(json);
+        }
+        self.compact_json()
+    }
+
+    fn compact_json(&self) -> rusqlite::Result<String> {
+        let json = serde_json::to_string(self)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if json.len() > MAX_CONFIG_BYTES as usize {
+            return Err(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_TOOBIG),
+                Some("Configuration exceeds the 2 MiB import limit".into()),
+            ));
+        }
+        Ok(json)
+    }
+}
+
+// Item counts alone cannot bound payload conditions or repeated animation
+// names. Check the resulting portable file before losing the previous state.
+fn commit_config(tx: rusqlite::Transaction<'_>) -> rusqlite::Result<()> {
+    ConfigFile::load(&tx)?.compact_json()?;
+    tx.commit()
+}
+
 impl Store {
+    pub fn config_file(&self) -> rusqlite::Result<ConfigFile> {
+        ConfigFile::load(&self.0.lock().unwrap())
+    }
+
     pub fn import_bundle(&self, bundle: &ImportBundle) -> rusqlite::Result<(usize, usize, usize)> {
         let mut conn = self.0.lock().unwrap();
         let tx = conn.transaction()?;
@@ -239,7 +347,7 @@ impl Store {
         {
             tx.execute("INSERT INTO settings(key,value) VALUES ('idle_mode',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![mode])?;
         }
-        tx.commit()?;
+        commit_config(tx)?;
         Ok((
             bundle.animations.len(),
             trigger_count,
@@ -767,14 +875,22 @@ impl Store {
                 params![key, value],
             )?;
         }
-        tx.commit()
+        if pairs
+            .iter()
+            .any(|(key, _)| matches!(*key, "idle_mode" | "idle_animation_id"))
+        {
+            commit_config(tx)
+        } else {
+            tx.commit()
+        }
     }
 
     pub fn select_idle_animation(&self, id: i64) -> rusqlite::Result<()> {
-        let conn = self.0.lock().unwrap();
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
         // Validate the reference and replace both keys in one statement, even
         // when a schedule fires concurrently with an edit or deletion.
-        let changed = conn.execute(
+        let changed = tx.execute(
             "INSERT OR REPLACE INTO settings(key, value)
              SELECT 'idle_animation_id', CAST(id AS TEXT) FROM animations WHERE id = ?1
              UNION ALL SELECT 'idle_mode', 'animation' FROM animations WHERE id = ?1",
@@ -783,7 +899,7 @@ impl Store {
         if changed == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        Ok(())
+        commit_config(tx)
     }
 
     pub fn brightness(&self) -> u8 {
@@ -886,14 +1002,15 @@ impl Store {
     // -- animations -----------------------------------------------------------
 
     pub fn list_animations(&self) -> Vec<Animation> {
-        let conn = self.0.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare(
+        Self::read_animations(&self.0.lock().unwrap()).unwrap_or_default()
+    }
+
+    fn read_animations(conn: &Connection) -> rusqlite::Result<Vec<Animation>> {
+        let mut stmt = conn.prepare(
             "SELECT id, name, spec, builtin, duration_ms FROM animations
              ORDER BY builtin DESC, name",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             let spec_json: String = row.get(2)?;
             Ok(Animation {
                 id: row.get(0)?,
@@ -902,9 +1019,8 @@ impl Store {
                 builtin: row.get::<_, i64>(3)? != 0,
                 duration_ms: row.get(4)?,
             })
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        })?;
+        rows.collect()
     }
 
     pub fn animation(&self, id: i64) -> Option<Animation> {
@@ -933,8 +1049,9 @@ impl Store {
         builtin: bool,
         duration_ms: Option<i64>,
     ) -> rusqlite::Result<i64> {
-        let conn = self.0.lock().unwrap();
-        conn.execute(
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO animations(name, spec, builtin, duration_ms) VALUES (?1, ?2, ?3, ?4)",
             params![
                 name,
@@ -943,11 +1060,9 @@ impl Store {
                 duration_ms
             ],
         )?;
-        conn.query_row(
-            "SELECT id FROM animations WHERE name = ?1",
-            params![name],
-            |row| row.get(0),
-        )
+        let id = tx.last_insert_rowid();
+        commit_config(tx)?;
+        Ok(id)
     }
 
     /// Rename and/or change an existing animation. Builtins are editable on
@@ -959,15 +1074,16 @@ impl Store {
         spec: &AnimSpec,
         duration_ms: Option<i64>,
     ) -> rusqlite::Result<()> {
-        let conn = self.0.lock().unwrap();
-        let changed = conn.execute(
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE animations SET name = ?2, spec = ?3, duration_ms = ?4 WHERE id = ?1",
             params![id, name, serde_json::to_string(spec).unwrap(), duration_ms],
         )?;
         if changed == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        Ok(())
+        commit_config(tx)
     }
 
     pub fn delete_animation(&self, id: i64) -> Result<(), String> {
@@ -1002,15 +1118,16 @@ impl Store {
     // -- triggers ---------------------------------------------------------------
 
     pub fn list_triggers(&self) -> Vec<Trigger> {
-        let conn = self.0.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare(
+        Self::read_triggers(&self.0.lock().unwrap()).unwrap_or_default()
+    }
+
+    fn read_triggers(conn: &Connection) -> rusqlite::Result<Vec<Trigger>> {
+        let mut stmt = conn.prepare(
             "SELECT id, name, source, event_type, clear_event_type, animation_id,
                     priority, duration_ms, enabled, policy
              FROM triggers ORDER BY priority DESC, name, id",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             Ok(Trigger {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -1027,16 +1144,16 @@ impl Store {
                     .and_then(|v| serde_json::from_str(&v).ok())
                     .unwrap_or_default(),
             })
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        })?;
+        rows.collect()
     }
 
     /// Insert (id == 0) or update (id != 0); returns the trigger id.
     pub fn save_trigger(&self, trigger: &Trigger) -> rusqlite::Result<i64> {
-        let conn = self.0.lock().unwrap();
-        if trigger.id == 0 {
-            conn.execute(
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = if trigger.id == 0 {
+            tx.execute(
                 "INSERT INTO triggers(name, source, event_type, clear_event_type,
                                       animation_id, priority, duration_ms, enabled, policy)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1052,9 +1169,9 @@ impl Store {
                     serde_json::to_string(&trigger.policy).unwrap_or_else(|_| "{}".into())
                 ],
             )?;
-            Ok(conn.last_insert_rowid())
+            tx.last_insert_rowid()
         } else {
-            let changed = conn.execute(
+            let changed = tx.execute(
                 "UPDATE triggers SET name = ?2, source = ?3, event_type = ?4,
                                      clear_event_type = ?5, animation_id = ?6,
                                      priority = ?7, duration_ms = ?8, enabled = ?9, policy = ?10
@@ -1075,8 +1192,10 @@ impl Store {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
-            Ok(trigger.id)
-        }
+            trigger.id
+        };
+        commit_config(tx)?;
+        Ok(id)
     }
 
     /// Reassign priorities from an explicit ordering, first = highest.
@@ -1102,7 +1221,7 @@ impl Store {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
         }
-        tx.commit()
+        commit_config(tx)
     }
 
     pub fn delete_trigger(&self, id: i64) -> rusqlite::Result<()> {
@@ -1114,14 +1233,15 @@ impl Store {
     // -- schedules ------------------------------------------------------------
 
     pub fn list_schedules(&self) -> Vec<Schedule> {
-        let conn = self.0.lock().unwrap();
-        let Ok(mut stmt) = conn.prepare(
+        Self::read_schedules(&self.0.lock().unwrap()).unwrap_or_default()
+    }
+
+    fn read_schedules(conn: &Connection) -> rusqlite::Result<Vec<Schedule>> {
+        let mut stmt = conn.prepare(
             "SELECT id, name, time, action, event_type, animation_id, enabled
              FROM schedules ORDER BY time, name",
-        ) else {
-            return Vec::new();
-        };
-        stmt.query_map([], |row| {
+        )?;
+        let rows = stmt.query_map([], |row| {
             Ok(Schedule {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -1131,16 +1251,16 @@ impl Store {
                 animation_id: row.get(5)?,
                 enabled: row.get::<_, i64>(6)? != 0,
             })
-        })
-        .map(|rows| rows.filter_map(Result::ok).collect())
-        .unwrap_or_default()
+        })?;
+        rows.collect()
     }
 
     /// Insert (id == 0) or update; returns the schedule id.
     pub fn save_schedule(&self, s: &Schedule) -> rusqlite::Result<i64> {
-        let conn = self.0.lock().unwrap();
-        if s.id == 0 {
-            conn.execute(
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        let id = if s.id == 0 {
+            tx.execute(
                 "INSERT INTO schedules(name, time, action, event_type, animation_id, enabled)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -1152,9 +1272,9 @@ impl Store {
                     s.enabled as i64
                 ],
             )?;
-            Ok(conn.last_insert_rowid())
+            tx.last_insert_rowid()
         } else {
-            let changed = conn.execute(
+            let changed = tx.execute(
                 "UPDATE schedules SET name = ?2, time = ?3, action = ?4,
                                       event_type = ?5, animation_id = ?6, enabled = ?7
                  WHERE id = ?1",
@@ -1171,8 +1291,10 @@ impl Store {
             if changed == 0 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
-            Ok(s.id)
-        }
+            s.id
+        };
+        commit_config(tx)?;
+        Ok(id)
     }
 
     pub fn delete_schedule(&self, id: i64) -> rusqlite::Result<()> {
@@ -1329,6 +1451,25 @@ mod tests {
             .is_err());
         assert_eq!(store.setting("gain_r").as_deref(), Some("255"));
         assert_eq!(store.setting("gain_g"), None);
+    }
+
+    #[test]
+    fn idle_changes_respect_the_portable_limit_without_blocking_other_settings() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut file = store.config_file().unwrap();
+        file.bundle.triggers[0].policy.payload_path = Some("build".into());
+        file.bundle.triggers[0].policy.payload_equals = Some(serde_json::json!(""));
+        let free = MAX_CONFIG_BYTES as usize - file.compact_json().unwrap().len();
+        file.bundle.triggers[0].policy.payload_equals = Some(serde_json::json!("x".repeat(free)));
+        store.import_bundle(&file.bundle).unwrap();
+        assert!(store.set_setting("idle_mode", "claude_usage").is_err());
+        assert!(store
+            .select_idle_animation(store.list_animations()[0].id)
+            .is_err());
+        assert_eq!(store.setting("idle_animation_id"), None);
+        assert_eq!(store.setting("idle_mode"), None);
+        store.set_setting("brightness", "42").unwrap();
+        assert_eq!(store.brightness(), 42);
     }
 
     #[test]

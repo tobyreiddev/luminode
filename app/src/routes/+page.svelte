@@ -443,7 +443,8 @@
       eventType: "",
       clearEventType: null,
       animationId: animations[0]?.id ?? 1,
-      priority: (triggers[0]?.priority ?? 0) + 10,
+      // Imported rules can already be at the backend's upper bound.
+      priority: Math.min(10_000, (triggers[0]?.priority ?? 0) + 10),
       durationMs: null,
       enabled: true,
       policy: { profile: activeProfile, payloadPath: null, payloadEquals: null, cooldownMs: null },
@@ -714,6 +715,13 @@
   // -- device / misc --
   async function adopt(port: string) {
     await invoke("adopt_device", { port }).catch(reportError);
+  }
+  function choosePort(select: HTMLSelectElement) {
+    // Adoption queues a probe. Only device:status confirms a connection.
+    // Keep the last confirmed value so even a lone port can be retried.
+    const port = select.value;
+    select.value = status.port ?? "";
+    void adopt(port);
   }
   async function snooze(minutes: number) {
     await invoke("snooze", { minutes }).catch(reportError);
@@ -1148,7 +1156,7 @@
             <label class="field">
               <span class="label">Serial port</span>
               {#if candidates.length > 0}
-                <select value={status.port ?? ""} onchange={(e) => adopt(e.currentTarget.value)}>
+                <select value={status.port ?? ""} onchange={(e) => choosePort(e.currentTarget)}>
                   {#if !status.port}<option disabled value="">Select a port…</option>{/if}
                   {#if status.port}<option value={status.port}>{status.port}</option>{/if}
                   {#each candidates.filter((c) => c.port !== status.port) as c}<option value={c.port}>{c.port}</option>{/each}
