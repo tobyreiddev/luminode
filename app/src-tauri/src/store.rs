@@ -875,14 +875,22 @@ impl Store {
                 params![key, value],
             )?;
         }
-        tx.commit()
+        if pairs
+            .iter()
+            .any(|(key, _)| matches!(*key, "idle_mode" | "idle_animation_id"))
+        {
+            commit_config(tx)
+        } else {
+            tx.commit()
+        }
     }
 
     pub fn select_idle_animation(&self, id: i64) -> rusqlite::Result<()> {
-        let conn = self.0.lock().unwrap();
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
         // Validate the reference and replace both keys in one statement, even
         // when a schedule fires concurrently with an edit or deletion.
-        let changed = conn.execute(
+        let changed = tx.execute(
             "INSERT OR REPLACE INTO settings(key, value)
              SELECT 'idle_animation_id', CAST(id AS TEXT) FROM animations WHERE id = ?1
              UNION ALL SELECT 'idle_mode', 'animation' FROM animations WHERE id = ?1",
@@ -891,7 +899,7 @@ impl Store {
         if changed == 0 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         }
-        Ok(())
+        commit_config(tx)
     }
 
     pub fn brightness(&self) -> u8 {
@@ -1419,6 +1427,25 @@ mod tests {
             .is_err());
         assert_eq!(store.setting("gain_r").as_deref(), Some("255"));
         assert_eq!(store.setting("gain_g"), None);
+    }
+
+    #[test]
+    fn idle_changes_respect_the_portable_limit_without_blocking_other_settings() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut file = store.config_file().unwrap();
+        file.bundle.triggers[0].policy.payload_path = Some("build".into());
+        file.bundle.triggers[0].policy.payload_equals = Some(serde_json::json!(""));
+        let free = MAX_CONFIG_BYTES as usize - file.compact_json().unwrap().len();
+        file.bundle.triggers[0].policy.payload_equals = Some(serde_json::json!("x".repeat(free)));
+        store.import_bundle(&file.bundle).unwrap();
+        assert!(store.set_setting("idle_mode", "claude_usage").is_err());
+        assert!(store
+            .select_idle_animation(store.list_animations()[0].id)
+            .is_err());
+        assert_eq!(store.setting("idle_animation_id"), None);
+        assert_eq!(store.setting("idle_mode"), None);
+        store.set_setting("brightness", "42").unwrap();
+        assert_eq!(store.brightness(), 42);
     }
 
     #[test]

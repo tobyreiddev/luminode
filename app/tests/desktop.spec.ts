@@ -30,7 +30,7 @@ test.beforeEach(async ({ page, legacy }) => {
     };
     const rules = [1, 2].map((id) => ({
       id, name: id === 1 ? "Build" : "Deploy", source: "cli", eventType: "progress",
-      clearEventType: "progress_done", enabled: true, priority: 30 - 10 * id,
+      clearEventType: "progress_done", enabled: true, priority: legacy && id === 1 ? 10_000 : 30 - 10 * id,
       animationId: 1, durationMs: null,
       policy: { profile: "Default", payloadPath: null, payloadEquals: null, cooldownMs: null },
     }));
@@ -141,6 +141,15 @@ test("toggling quiet hours uses the saved times and discards invalid drafts", as
 test.describe("settings from earlier versions", () => {
   test.use({ legacy: true });
 
+  test("a rule can be added when another already has maximum priority", async ({ page }) => {
+    await page.getByRole("button", { name: "Rules" }).click();
+    await page.getByRole("button", { name: "+ Add rule" }).click();
+    await page.getByPlaceholder("rule name…").fill("Package");
+    await page.getByLabel("Event type", { exact: true }).fill("package");
+    await page.getByRole("button", { name: "Save rule" }).click();
+    expect((await calls(page, "save_trigger"))[0]).toMatchObject({ trigger: { priority: 10_000 } });
+  });
+
   test("quiet hours can be re-enabled after equal times were saved", async ({ page }) => {
     await page.getByRole("button", { name: "Settings" }).click();
     await page.getByRole("switch", { name: "Quiet hours" }).click();
@@ -186,6 +195,18 @@ test("cap changes preserve the requested brightness and the only device is selec
   await page.getByRole("slider", { name: "Brightness cap" }).fill("70");
   await expect(page.getByRole("slider", { name: "Brightness", exact: true })).toHaveValue("220");
   expect(await calls(page, "set_brightness_cap")).toEqual([{ value: 70 }]);
+});
+
+test("a failed port selection can be retried without navigating away", async ({ page }) => {
+  await page.getByRole("button", { name: "Devices" }).click();
+  await page.evaluate(() => { window.failCommand = "adopt_device"; });
+  const port = page.getByLabel("Serial port");
+  await port.selectOption("/dev/cu.usbmodem1234");
+  await expect(page.getByText(/Test write failed/)).toBeVisible();
+  await expect(port).toHaveValue("");
+  await page.evaluate(() => { window.failCommand = undefined; });
+  await port.selectOption("/dev/cu.usbmodem1234");
+  expect(await calls(page, "adopt_device")).toHaveLength(2);
 });
 
 test("theme and scene changes use the selected value and survive navigation", async ({ page }) => {
