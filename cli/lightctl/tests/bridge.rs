@@ -32,6 +32,9 @@ fn wrapped_commands_keep_arguments_out_of_both_events_and_preserve_exit_code() {
                 Err(e) => panic!("missing {expected} event: {e}"),
             }
         };
+        // macOS can inherit O_NONBLOCK from the listener. The accepted
+        // stream needs a blocking read with a timeout while the CLI writes.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
