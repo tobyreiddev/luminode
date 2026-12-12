@@ -319,7 +319,7 @@ input shapes apart on its own: **hook** JSON becomes `claude/active`
 JSON becomes `claude/usage {"session": %, "weekly": %}` from the
 `rate_limits` block (Pro/Max subscribers only; also prints
 `Opus 4.8 · 5h 42% · 7d 61%` so it doubles as your statusline). Usage
-events are emitted only when the rounded percentages change, and the
+events are deduplicated in memory by session until the next prompt, and the
 command always exits 0 — a dead light never breaks Claude Code.
 
 Seeded triggers: **Claude working** (breathing clay while a turn runs),

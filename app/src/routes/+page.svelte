@@ -1175,7 +1175,7 @@
                   <li class={item.state}>
                     <span class="hook-mark">{item.state === "ours" ? "✓" : item.state === "foreign" ? "•" : "○"}</span>
                     <span class="grow">{item.label}{#if item.optional && item.state !== "ours"}<span class="dim"> — optional</span>{/if}</span>
-                    {#if item.state === "foreign"}<small class="dim mono">taken by {item.command}</small>{/if}
+                    {#if item.state === "foreign"}<small class="dim mono">existing command preserved</small>{/if}
                   </li>
                 {/each}
               </ul>

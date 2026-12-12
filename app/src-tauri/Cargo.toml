@@ -26,6 +26,9 @@ serde = { version = "1", features = ["derive"] }
 # a config file it only meant to add three keys to.
 serde_json = { version = "1", features = ["preserve_order"] }
 serialport = "4"
+tempfile = "3"
+rustix = { version = "1", features = ["process"] }
+shlex = "2"
 # `bundled` compiles SQLite from source so there is no system dependency.
 rusqlite = { version = "0.44", features = ["bundled"] }
 # Tauri's async runtime is tokio; we depend on it directly for the unix
@@ -44,6 +47,3 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # CFString/CFRunLoop wrappers for the screen-lock notification observer.
 core-foundation = "0.10"
-
-[dev-dependencies]
-tempfile = "3"
