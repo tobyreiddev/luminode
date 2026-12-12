@@ -72,12 +72,13 @@ builds with `arduino-cli`, not cargo.
 ## Prerequisites
 
 - Rust (stable, via [rustup](https://rustup.rs))
-- Node 20+ (frontend tooling)
+- Node 26 LTS (frontend tooling)
 - [arduino-cli](https://arduino.github.io/arduino-cli/) with
-  `arduino:avr` core and libraries: `arduino-cli lib install "FastLED@3.7.8" "ArduinoJson@6.21.5"`
+  `arduino:avr` core and libraries: `arduino-cli lib install "FastLED@3.7.8" "ArduinoJson@6.21.6"`
   — FastLED must stay on 3.7.x: 3.10.x's AVR backend ignores the requested
   data/clock pins for SPI chipsets (drives hardware SPI on the ICSP pins
-  instead), so the strip on pins 5/6 receives nothing.
+  instead), so the strip on pins 5/6 receives nothing. ArduinoJson 6 keeps
+  the 384-byte parser buffer statically bounded on the 2.5 KiB Micro.
 
 ## Hardware
 
@@ -117,7 +118,7 @@ arduino-cli compile --fqbn arduino:avr:micro firmware/luminode
 arduino-cli upload -p /dev/cu.usbmodemXXXX --fqbn arduino:avr:micro firmware/luminode
 
 # 2. Desktop app
-cd app && npm install
+cd app && npm ci
 npm run tauri dev          # development (hot reload)
 npm run tauri build        # release bundle (.app / .dmg)
 
