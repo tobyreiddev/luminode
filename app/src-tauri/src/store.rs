@@ -1206,14 +1206,14 @@ impl Store {
         };
         stmt.query_map(params![limit], |row| {
             let payload: Option<String> = row.get(3)?;
-            Ok(Event {
-                ts: row.get(0)?,
-                source: row.get(1)?,
-                event_type: row.get(2)?,
-                payload: payload
+            Ok(Event::at(
+                row.get(1)?,
+                row.get(2)?,
+                payload
                     .and_then(|p| serde_json::from_str(&p).ok())
                     .unwrap_or(serde_json::Value::Null),
-            })
+                row.get(0)?,
+            ))
         })
         .map(|rows| rows.filter_map(Result::ok).collect())
         .unwrap_or_default()
@@ -1264,6 +1264,29 @@ fn migrate_legacy_names(conn: &Connection) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn historical_command_arguments_are_hidden_without_rewriting_existing_rows() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let raw = r#"{"command":"tool --private example","exit_code":2}"#;
+        store.0.lock().unwrap().execute(
+            "INSERT INTO event_log(ts_ms,source,event_type,payload) VALUES(123,'cli','run_failed',?1)",
+            [raw],
+        ).unwrap();
+        let history = store.recent_events(1);
+        assert_eq!(history[0].ts, 123);
+        assert_eq!(
+            history[0].payload,
+            serde_json::json!({"command":"[redacted]","exit_code":2})
+        );
+        let stored: String = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT payload FROM event_log", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, raw);
+    }
 
     #[test]
     fn settings_fail_as_a_group_and_report_the_error() {

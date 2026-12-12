@@ -40,8 +40,16 @@ writes newline-JSON events to it. Lines may carry an optional `"source"`
 | `lightctl claude` (stdin bridge) | `claude/active`, `claude/stopped`, `claude/usage` `{"session","weekly"}` — see README "Integrations" for the hooks/statusline wiring |
 
 `lightctl run` passes the wrapped command's exit code through and still runs
-the command when the app is down. Only the executable basename goes into the event log. Arguments stay local to the process. Handy
-shell helper:
+the command when the app is down. The CLI sends only the executable name.
+Older CLI versions sent arguments too. The app hides ambiguous command names
+containing whitespace before publishing new run events or showing old history.
+Custom event payloads are logged as supplied, so keep secrets out of them.
+
+Upgrading leaves existing database rows intact. To remove old command lines
+from the app's history, use **Settings → Advanced → Event log → Clear**.
+This clears the entire event log.
+
+For a shell shortcut, add this to your profile.
 
 ```sh
 # ~/.zshrc — flash the strip when any long command finishes
@@ -123,8 +131,7 @@ on a different account, can't overwrite your live numbers. The app deduplicates 
 
 Common requirements:
 
-1. **Token storage:** OS keychain via the `keyring` crate (or
-   `tauri-plugin-stronghold`) — never SQLite or JSON. The settings table may
+1. **Token storage:** OS keychain via `keyring-core` and the native store. The settings table may
    hold non-secret config (workspace name, calendar id).
 2. **Module shape:** own polling/webhook loop in
    `sources/<name>.rs`, spawned from `lib.rs` only when credentials exist;

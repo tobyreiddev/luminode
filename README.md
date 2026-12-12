@@ -474,9 +474,8 @@ Decisions made during initial implementation, 2026-07-11:
   model, so there's no second code path.
 - **Trigger priority is list order** — users drag rows instead of typing
   numbers; `reorder_triggers` writes priorities spaced by 10 in one
-  transaction. Manual control sits at `i32::MAX`: once no number is
-  user-visible, "an explicit click always wins" is the only rule that
-  doesn't surprise. Trigger mutations run through
+  transaction. Manual control outranks every rule. Identify and editor
+  previews temporarily override manual control. Trigger mutations run through
   `TriggerEngine::sync_with_store`, so disabling/deleting a trigger kills
   its live overlay immediately.
 - **Claude Code integration is just another lightctl caller** — hooks and
@@ -492,7 +491,7 @@ Decisions made during initial implementation, 2026-07-11:
   Frames flow through a bounded channel and are _dropped_ under backpressure
   — a stale frame is worse than a skipped one.
 - **Secrets policy** (for future integrations): OAuth tokens go in the OS
-  keychain (`keyring` crate), never SQLite/JSON — see docs/integrations.md.
+  keychain through `keyring-core`. See docs/integrations.md.
 
 ## Current status / roadmap
 

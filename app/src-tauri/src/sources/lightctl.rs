@@ -218,6 +218,32 @@ mod tests {
         assert!(parse_line("not json").is_none());
     }
 
+    #[test]
+    fn legacy_run_arguments_never_reach_the_bus() {
+        for kind in ["run_started", "run_succeeded", "run_failed"] {
+            let line = serde_json::json!({
+                "type": kind,
+                "payload": {"command":"/usr/bin/tool --private example", "duration_secs":1}
+            });
+            let ev = parse_line(&line.to_string()).unwrap();
+            assert_eq!(ev.payload["command"], "[redacted]");
+            assert_eq!(ev.payload["duration_secs"], 1);
+        }
+        let parsed = |line| parse_line(line).unwrap().payload["command"].clone();
+        assert_eq!(
+            parsed(r#"{"type":"run_started","payload":{"command":"/bin/sh"}}"#),
+            "sh"
+        );
+        assert_eq!(
+            parsed(r#"{"type":"run_started","payload":{"command":"make"}}"#),
+            "make"
+        );
+        assert_eq!(
+            parsed(r#"{"type":"custom","payload":{"command":"two words"}}"#),
+            "two words"
+        );
+    }
+
     #[tokio::test]
     async fn bounded_reader_rejects_oversized_lines() {
         let input = format!("{}\n", "x".repeat(MAX_LINE_BYTES));
