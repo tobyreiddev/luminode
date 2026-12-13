@@ -32,11 +32,34 @@ pub struct Event {
 
 impl Event {
     pub fn new(source: &str, event_type: &str, payload: serde_json::Value) -> Self {
+        Self::at(source.to_owned(), event_type.to_owned(), payload, now_ms())
+    }
+
+    pub fn at(source: String, event_type: String, mut payload: serde_json::Value, ts: i64) -> Self {
+        // Older lightctl versions joined argv with spaces. An executable
+        // containing spaces is indistinguishable from one with arguments.
+        // Apply the same rule to the live feed, history and replays.
+        if source == "cli"
+            && matches!(
+                event_type.as_str(),
+                "run_started" | "run_failed" | "run_succeeded"
+            )
+        {
+            if let Some(command) = payload.get_mut("command") {
+                let basename = command
+                    .as_str()
+                    .filter(|s| !s.contains(char::is_whitespace) && !s.contains(char::is_control))
+                    .and_then(|s| std::path::Path::new(s).file_name())
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("[redacted]");
+                *command = serde_json::Value::String(basename.to_owned());
+            }
+        }
         Self {
-            source: source.to_string(),
-            event_type: event_type.to_string(),
+            source,
+            event_type,
             payload,
-            ts: now_ms(),
+            ts,
             log_id: None,
             poll_version: None,
         }
