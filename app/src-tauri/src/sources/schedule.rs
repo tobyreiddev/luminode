@@ -51,10 +51,14 @@ pub fn spawn(store: Store, bus: Bus, engine: Arc<TriggerEngine>) {
                     }
                     "idle" => {
                         if let Some(id) = s.animation_id {
-                            store.set_setting("idle_animation_id", &id.to_string());
-                            // A scheduled swap must be visible even if idle
-                            // was showing the Claude usage gauge.
-                            store.set_setting("idle_mode", "animation");
+                            if store.select_idle_animation(id).is_err() {
+                                let _ = bus.send(Event::new(
+                                    "time",
+                                    "idle_failed",
+                                    serde_json::json!({ "schedule": s.name }),
+                                ));
+                                continue;
+                            }
                             engine.recompute();
                             let _ = bus.send(Event::new(
                                 "time",

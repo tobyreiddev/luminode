@@ -481,20 +481,20 @@ impl Store {
             ))?;
         }
         let store = Self(Arc::new(Mutex::new(conn)));
-        store.seed_if_new();
-        store.seed_claude();
-        store.seed_codex();
-        store.seed_meetings();
-        store.seed_display();
+        store.seed_if_new()?;
+        store.seed_claude()?;
+        store.seed_codex()?;
+        store.seed_meetings()?;
+        store.seed_display()?;
         Ok(store)
     }
 
     /// First-run seed: built-in animations plus default triggers wiring up
     /// the zero-auth event sources, so the pipeline demonstrably works on
     /// day one. Users can edit or disable all of it.
-    fn seed_if_new(&self) {
+    fn seed_if_new(&self) -> rusqlite::Result<()> {
         if self.setting("seeded").is_some() {
-            return;
+            return Ok(());
         }
         // `..AnimSpec::off()` fills the fields a seed doesn't care about, so
         // adding a field to AnimSpec doesn't touch every literal here. The
@@ -632,15 +632,15 @@ impl Store {
         for trigger in triggers {
             let _ = self.save_trigger(&trigger);
         }
-        self.set_setting("seeded", "1");
+        self.set_setting("seeded", "1")
     }
 
     /// Later seed wave (own flag, so databases created before it exist get
     /// it too): Claude Code integration — the `lightctl claude` bridge emits
     /// claude/active, claude/stopped, and claude/usage {session, weekly}.
-    fn seed_claude(&self) {
+    fn seed_claude(&self) -> rusqlite::Result<()> {
         if self.setting("seeded_claude").is_some() {
-            return;
+            return Ok(());
         }
         let working = self.save_animation(
             "Claude Working",
@@ -725,14 +725,14 @@ impl Store {
         for trigger in triggers {
             let _ = self.save_trigger(&trigger);
         }
-        self.set_setting("seeded_claude", "1");
+        self.set_setting("seeded_claude", "1")
     }
 
     /// Codex command hooks emit codex/active and codex/stopped through
     /// `lightctl codex`. Keep this visually distinct from Claude's clay tone.
-    fn seed_codex(&self) {
+    fn seed_codex(&self) -> rusqlite::Result<()> {
         if self.setting("seeded_codex").is_some() {
-            return;
+            return Ok(());
         }
         let working = self.save_animation(
             "Codex Working",
@@ -778,13 +778,13 @@ impl Store {
                 policy: TriggerPolicy::default(),
             });
         }
-        self.set_setting("seeded_codex", "1");
+        self.set_setting("seeded_codex", "1")
     }
 
     /// Seed wave 3: meeting/call awareness (calendar + mic sources).
-    fn seed_meetings(&self) {
+    fn seed_meetings(&self) -> rusqlite::Result<()> {
         if self.setting("seeded_meetings").is_some() {
-            return;
+            return Ok(());
         }
         let meeting_red = self
             .list_animations()
@@ -822,14 +822,14 @@ impl Store {
                 });
             }
         }
-        self.set_setting("seeded_meetings", "1");
+        self.set_setting("seeded_meetings", "1")
     }
 
     /// Seed wave 4: display sleep → dark strip (distinct from screen lock —
     /// a display can sleep without locking).
-    fn seed_display(&self) {
+    fn seed_display(&self) -> rusqlite::Result<()> {
         if self.setting("seeded_display").is_some() {
-            return;
+            return Ok(());
         }
         if let Some(off) = self.list_animations().iter().find(|a| a.name == "Off") {
             let _ = self.save_trigger(&Trigger {
@@ -845,7 +845,7 @@ impl Store {
                 policy: TriggerPolicy::default(),
             });
         }
-        self.set_setting("seeded_display", "1");
+        self.set_setting("seeded_display", "1")
     }
 
     // -- settings -----------------------------------------------------------
@@ -860,13 +860,46 @@ impl Store {
         .ok()
     }
 
-    pub fn set_setting(&self, key: &str, value: &str) {
-        let conn = self.0.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT INTO settings(key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        );
+    pub fn set_setting(&self, key: &str, value: &str) -> rusqlite::Result<()> {
+        self.set_settings(&[(key, value)])
+    }
+
+    /// Commit a complete preference change before updating the running engine.
+    pub fn set_settings(&self, pairs: &[(&str, &str)]) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (key, value) in pairs {
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        if pairs
+            .iter()
+            .any(|(key, _)| matches!(*key, "idle_mode" | "idle_animation_id"))
+        {
+            commit_config(tx)
+        } else {
+            tx.commit()
+        }
+    }
+
+    pub fn select_idle_animation(&self, id: i64) -> rusqlite::Result<()> {
+        let mut conn = self.0.lock().unwrap();
+        let tx = conn.transaction()?;
+        // Validate the reference and replace both keys in one statement, even
+        // when a schedule fires concurrently with an edit or deletion.
+        let changed = tx.execute(
+            "INSERT OR REPLACE INTO settings(key, value)
+             SELECT 'idle_animation_id', CAST(id AS TEXT) FROM animations WHERE id = ?1
+             UNION ALL SELECT 'idle_mode', 'animation' FROM animations WHERE id = ?1",
+            [id],
+        )?;
+        if changed == 0 {
+            return Err(rusqlite::Error::QueryReturnedNoRows);
+        }
+        commit_config(tx)
     }
 
     pub fn brightness(&self) -> u8 {
@@ -1272,12 +1305,16 @@ impl Store {
 
     // -- event log ------------------------------------------------------------
 
-    pub fn log_event(&self, ev: &Event) {
+    pub fn log_event(&self, ev: &Event) -> Option<i64> {
         let conn = self.0.lock().unwrap();
-        let _ = conn.execute(
+        // Keep delivering live events if logging fails. Only a successful
+        // insert can be matched to a row in the startup snapshot.
+        conn.execute(
             "INSERT INTO event_log(ts_ms, source, event_type, payload) VALUES (?1, ?2, ?3, ?4)",
             params![ev.ts, ev.source, ev.event_type, ev.payload.to_string()],
-        );
+        )
+        .ok()?;
+        Some(conn.last_insert_rowid())
     }
 
     pub fn clear_events(&self) -> rusqlite::Result<()> {
@@ -1304,7 +1341,7 @@ impl Store {
     pub fn recent_events(&self, limit: u32) -> Vec<Event> {
         let conn = self.0.lock().unwrap();
         let Ok(mut stmt) = conn.prepare(
-            "SELECT ts_ms, source, event_type, payload FROM event_log
+            "SELECT ts_ms, source, event_type, payload, id FROM event_log
              ORDER BY id DESC LIMIT ?1",
         ) else {
             return Vec::new();
@@ -1312,6 +1349,7 @@ impl Store {
         stmt.query_map(params![limit], |row| {
             let payload: Option<String> = row.get(3)?;
             Ok(Event {
+                log_id: Some(row.get(4)?),
                 poll_version: None,
                 ts: row.get(0)?,
                 source: row.get(1)?,
@@ -1372,6 +1410,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_fail_as_a_group_and_report_the_error() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.set_setting("gain_r", "255").unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER simulate_error BEFORE INSERT ON settings
+             WHEN NEW.key = 'gain_g' BEGIN SELECT RAISE(ABORT, 'failed write'); END;",
+            )
+            .unwrap();
+        assert!(store
+            .set_settings(&[("gain_r", "1"), ("gain_g", "2")])
+            .is_err());
+        assert_eq!(store.setting("gain_r").as_deref(), Some("255"));
+        assert_eq!(store.setting("gain_g"), None);
+    }
+
+    #[test]
+    fn idle_changes_respect_the_portable_limit_without_blocking_other_settings() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let mut file = store.config_file().unwrap();
+        file.bundle.triggers[0].policy.payload_path = Some("build".into());
+        file.bundle.triggers[0].policy.payload_equals = Some(serde_json::json!(""));
+        let free = MAX_CONFIG_BYTES as usize - file.compact_json().unwrap().len();
+        file.bundle.triggers[0].policy.payload_equals = Some(serde_json::json!("x".repeat(free)));
+        store.import_bundle(&file.bundle).unwrap();
+        assert!(store.set_setting("idle_mode", "claude_usage").is_err());
+        assert!(store
+            .select_idle_animation(store.list_animations()[0].id)
+            .is_err());
+        assert_eq!(store.setting("idle_animation_id"), None);
+        assert_eq!(store.setting("idle_mode"), None);
+        store.set_setting("brightness", "42").unwrap();
+        assert_eq!(store.brightness(), 42);
+    }
+
+    #[test]
+    fn idle_selection_only_replaces_live_usage_for_valid_animations() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        store.set_setting("idle_mode", "claude_usage").unwrap();
+        assert!(store.select_idle_animation(-1).is_err());
+        assert_eq!(store.setting("idle_mode").as_deref(), Some("claude_usage"));
+        assert_eq!(store.setting("idle_animation_id"), None);
+        let id = store.list_animations()[0].id;
+        store.select_idle_animation(id).unwrap();
+        assert_eq!(store.setting("idle_mode").as_deref(), Some("animation"));
+        assert_eq!(store.setting("idle_animation_id"), Some(id.to_string()));
+    }
+
+    #[test]
+    fn identical_events_have_distinct_ids_shared_by_the_live_feed_and_history() {
+        let store = Store::open(Path::new(":memory:")).unwrap();
+        let event = Event::new("time", "sunset", serde_json::Value::Null);
+        let first = store.log_event(&event).unwrap();
+        let second = store.log_event(&event).unwrap();
+        assert_ne!(first, second);
+        let history = store.recent_events(2);
+        assert_eq!(history[0].log_id, Some(second));
+        assert_eq!(history[1].log_id, Some(first));
+        assert_eq!(history[0].ts, history[1].ts);
+        assert_eq!(serde_json::to_value(&history[0]).unwrap()["logId"], second);
+    }
+
+    #[test]
     fn store_seeds_and_queries_animation_directly() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("test.db")).unwrap();
@@ -1424,7 +1528,7 @@ mod tests {
             .unwrap();
         assert!(store.list_animations().iter().any(|a| a.name == "Imported"));
         assert!(store.can_undo_import());
-        store.set_setting("brightness_cap", "33");
+        store.set_setting("brightness_cap", "33").unwrap();
         store.undo_import().unwrap();
         assert_eq!(store.setting("brightness_cap").as_deref(), Some("33"));
         assert!(store.list_animations().iter().all(|a| a.name != "Imported"));
@@ -1451,7 +1555,9 @@ mod tests {
         let id = store
             .save_animation("custom", &AnimSpec::off(), false, None)
             .unwrap();
-        store.set_setting("idle_animation_id", &id.to_string());
+        store
+            .set_setting("idle_animation_id", &id.to_string())
+            .unwrap();
         let schedule = store
             .save_schedule(&Schedule {
                 id: 0,
@@ -1540,10 +1646,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lighting.db");
         let store = Store::open(&path).unwrap();
-        store.set_setting("brightness_cap", "25");
+        store.set_setting("brightness_cap", "25").unwrap();
         assert_eq!(store.brightness(), 64);
         assert_eq!(store.capped_brightness(), 25);
-        store.set_setting("brightness", "200");
+        store.set_setting("brightness", "200").unwrap();
         drop(store);
         let store = Store::open(&path).unwrap();
         assert_eq!(store.capped_brightness(), 25);

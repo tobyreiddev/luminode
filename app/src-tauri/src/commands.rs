@@ -111,7 +111,10 @@ pub fn get_active_profile(state: State<AppState>) -> String {
 #[tauri::command]
 pub fn set_active_profile(state: State<AppState>, profile: String) -> Result<(), String> {
     validate_text(&profile, "profile", MAX_NAME_LEN)?;
-    state.store.set_setting("active_profile", &profile);
+    state
+        .store
+        .set_setting("active_profile", &profile)
+        .map_err(|e| e.to_string())?;
     state.triggers.sync_with_store();
     Ok(())
 }
@@ -159,9 +162,12 @@ pub fn set_quiet_hours(
     }
     state
         .store
-        .set_setting("quiet_enabled", if enabled { "true" } else { "false" });
-    state.store.set_setting("quiet_start", &start);
-    state.store.set_setting("quiet_end", &end);
+        .set_settings(&[
+            ("quiet_enabled", if enabled { "true" } else { "false" }),
+            ("quiet_start", &start),
+            ("quiet_end", &end),
+        ])
+        .map_err(|e| e.to_string())?;
     state.triggers.recompute();
     Ok(())
 }
@@ -241,13 +247,17 @@ pub fn clear_manual(state: State<AppState>) {
 }
 
 #[tauri::command]
-pub fn set_brightness(state: State<AppState>, value: u8) {
+pub fn set_brightness(state: State<AppState>, value: u8) -> Result<(), String> {
     // The user-set value is stored as given; the brightness *cap* (Devices ›
     // Power & Calibration) is applied on top so the strip never exceeds it.
     let capped = value.min(state.store.brightness_cap());
+    state
+        .store
+        .set_setting("brightness", &value.to_string())
+        .map_err(|e| e.to_string())?;
     state.engine.set_brightness(capped);
-    state.store.set_setting("brightness", &value.to_string());
     state.triggers.note_activity();
+    Ok(())
 }
 
 #[tauri::command]
@@ -260,12 +270,14 @@ pub fn get_brightness(state: State<AppState>) -> u8 {
 /// Master power. Off drives the device to brightness 0 (darkening native
 /// effects too) while the stored brightness value survives for power-on.
 #[tauri::command]
-pub fn set_power(state: State<AppState>, on: bool) {
-    state.engine.set_power(on);
+pub fn set_power(state: State<AppState>, on: bool) -> Result<(), String> {
     state
         .store
-        .set_setting("power", if on { "true" } else { "false" });
+        .set_setting("power", if on { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    state.engine.set_power(on);
     state.triggers.note_activity();
+    Ok(())
 }
 
 /// Upper bound on strip brightness (10–255). Re-applies to the live output.
@@ -276,7 +288,8 @@ pub fn set_brightness_cap(state: State<AppState>, value: u8) -> Result<(), Strin
     }
     state
         .store
-        .set_setting("brightness_cap", &value.to_string());
+        .set_setting("brightness_cap", &value.to_string())
+        .map_err(|e| e.to_string())?;
     // Re-clamp the current set brightness against the new cap.
     state.engine.set_brightness(state.store.capped_brightness());
     Ok(())
@@ -290,12 +303,15 @@ pub fn set_calibration(
     gain: [u8; 3],
     reversed: bool,
 ) -> Result<(), String> {
-    state.store.set_setting("gain_r", &gain[0].to_string());
-    state.store.set_setting("gain_g", &gain[1].to_string());
-    state.store.set_setting("gain_b", &gain[2].to_string());
     state
         .store
-        .set_setting("orientation", if reversed { "rtl" } else { "ltr" });
+        .set_settings(&[
+            ("gain_r", &gain[0].to_string()),
+            ("gain_g", &gain[1].to_string()),
+            ("gain_b", &gain[2].to_string()),
+            ("orientation", if reversed { "rtl" } else { "ltr" }),
+        ])
+        .map_err(|e| e.to_string())?;
     state
         .engine
         .set_calibration(crate::animation::Calibration { gain, reversed });
@@ -303,8 +319,7 @@ pub fn set_calibration(
 }
 
 /// Flash the whole strip white for ~1.4s, then revert — a "which strip is
-/// this?" identify pulse. Uses the manual-with-expiry path so it falls away
-/// on its own.
+/// this?" pulse. The preview expires without replacing manual control.
 #[tauri::command]
 pub fn identify(state: State<AppState>) {
     let white = AnimSpec {
@@ -328,11 +343,13 @@ pub fn set_editor_preview(state: State<AppState>, spec: Option<AnimSpec>) -> Res
 
 /// Minutes of inactivity before the strip dims (0 = never).
 #[tauri::command]
-pub fn set_idle_dim(state: State<AppState>, minutes: u32) {
+pub fn set_idle_dim(state: State<AppState>, minutes: u32) -> Result<(), String> {
     state
         .store
-        .set_setting("idle_dim_minutes", &minutes.to_string());
+        .set_setting("idle_dim_minutes", &minutes.to_string())
+        .map_err(|e| e.to_string())?;
     state.triggers.set_idle_dim_minutes(minutes);
+    Ok(())
 }
 
 /// UI accent color (hex like "#E8A33D"). Purely cosmetic; persisted so it
@@ -344,22 +361,28 @@ pub fn set_accent(state: State<AppState>, hex: String) -> Result<(), String> {
     if !ok {
         return Err("accent must be a #rrggbb hex color".into());
     }
-    state.store.set_setting("accent", &hex);
+    state
+        .store
+        .set_setting("accent", &hex)
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 /// Whether to keep the window hidden (tray-only) on launch.
 #[tauri::command]
-pub fn set_start_minimized(state: State<AppState>, enabled: bool) {
+pub fn set_start_minimized(state: State<AppState>, enabled: bool) -> Result<(), String> {
     state
         .store
-        .set_setting("start_minimized", if enabled { "true" } else { "false" });
+        .set_setting("start_minimized", if enabled { "true" } else { "false" })
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Launch-at-login, backed by the autostart plugin (same state the tray
 /// toggle shows). Returns the *actual* enabled state after the change.
 #[tauri::command]
 pub fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, String> {
+    use tauri::{Emitter, Manager};
     use tauri_plugin_autostart::ManagerExt as _;
     let launcher = app.autolaunch();
     let result = if enabled {
@@ -368,7 +391,11 @@ pub fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<bool, Strin
         launcher.disable()
     };
     result.map_err(|e| e.to_string())?;
-    Ok(launcher.is_enabled().unwrap_or(enabled))
+    let actual = launcher.is_enabled().unwrap_or(enabled);
+    let menu_item = app.state::<tauri::menu::CheckMenuItem<tauri::Wry>>();
+    let _ = menu_item.set_checked(actual);
+    let _ = app.emit("settings:autostart", actual);
+    Ok(actual)
 }
 
 /// Everything the redesigned UI needs to render its controls in one call.
@@ -506,12 +533,10 @@ pub fn apply_animation(state: State<AppState>, id: i64) -> Result<(), String> {
 
 #[tauri::command]
 pub fn set_idle_animation(state: State<AppState>, id: i64) -> Result<(), String> {
-    if state.store.animation(id).is_none() {
-        return Err("unknown idle animation".into());
-    }
-    state
-        .store
-        .set_setting("idle_animation_id", &id.to_string());
+    state.store.select_idle_animation(id).map_err(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => "unknown idle animation".to_owned(),
+        err => err.to_string(),
+    })?;
     state.triggers.recompute();
     Ok(())
 }
@@ -531,7 +556,10 @@ pub fn set_idle_mode(state: State<AppState>, mode: String) -> Result<(), String>
     if mode != "animation" && mode != "claude_usage" {
         return Err(format!("unknown idle mode: {mode}"));
     }
-    state.store.set_setting("idle_mode", &mode);
+    state
+        .store
+        .set_setting("idle_mode", &mode)
+        .map_err(|e| e.to_string())?;
     state.triggers.recompute();
     Ok(())
 }

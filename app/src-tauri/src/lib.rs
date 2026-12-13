@@ -143,8 +143,8 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     loop {
                         match rx.recv().await {
-                            Ok(ev) => ev.if_current(|ev| {
-                                store.log_event(&ev);
+                            Ok(ev) => ev.if_current(|mut ev| {
+                                ev.log_id = store.log_event(&ev);
                                 let _ = handle.emit("bus:event", &ev);
                                 triggers.on_event(&ev);
                             }),
@@ -307,6 +307,7 @@ fn setup_tray(
         app.autolaunch().is_enabled().unwrap_or(false),
         None::<&str>,
     )?;
+    app.manage(autostart.clone());
     let quit = MenuItem::with_id(app, "quit", "Quit Luminode", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -341,22 +342,26 @@ fn setup_tray(
                 let on = !engine
                     .tray_preview
                     .load(std::sync::atomic::Ordering::Relaxed);
-                engine
-                    .tray_preview
-                    .store(on, std::sync::atomic::Ordering::Relaxed);
-                store.set_setting("tray_animation", if on { "true" } else { "false" });
-                let _ = tray_anim.set_checked(on);
+                if store
+                    .set_setting("tray_animation", if on { "true" } else { "false" })
+                    .is_ok()
+                {
+                    engine
+                        .tray_preview
+                        .store(on, std::sync::atomic::Ordering::Relaxed);
+                }
+                let _ = tray_anim.set_checked(
+                    engine
+                        .tray_preview
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                );
             }
             "autostart" => {
-                // Toggle, then reflect the *actual* state back onto the
-                // menu item (enable/disable can fail, e.g. dev builds).
-                let launcher = app.autolaunch();
-                let _ = if launcher.is_enabled().unwrap_or(false) {
-                    launcher.disable()
-                } else {
-                    launcher.enable()
-                };
-                let _ = autostart.set_checked(launcher.is_enabled().unwrap_or(false));
+                let current = app.autolaunch().is_enabled().unwrap_or(false);
+                if commands::set_autostart(app.clone(), !current).is_err() {
+                    let _ = autostart.set_checked(current);
+                    let _ = app.emit("settings:autostart-error", ());
+                }
             }
             "quit" => app.exit(0),
             _ => {}

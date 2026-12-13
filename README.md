@@ -44,7 +44,7 @@ current effect as a new animation.
 
 ![Luminode Animations section: built-in animations including Claude Working, Failure Flash and Idle Rainbow, each with a colour preview and Apply button, above a manual control panel](docs/images/animations.png)
 
-**Devices** picks the serial port and stores per-strip calibration — a brightness cap and
+**Devices** picks the serial port and stores calibration in the app — a brightness cap and
 per-channel gain, re-sent on every connect so colours match across effects.
 
 ![Luminode Devices tab: serial port and orientation selectors, brightness cap and red/green/blue gain sliders, and a known-devices list showing firmware version and LED count](docs/images/devices.png)
@@ -123,9 +123,12 @@ npm run tauri dev          # development (hot reload)
 npm run tauri build        # release bundle (.app / .dmg)
 
 # 3. CLI (optional but fun)
+cd ..
 cargo build --release -p lightctl
 cp target/release/lightctl ~/bin/   # or anywhere on PATH
 ```
+
+For frontend tests, see the [desktop test instructions](app/README.md#frontend-regression-tests).
 
 The app is tray-first: closing the window hides it; quit from the tray menu.
 On macOS you can reopen the hidden window from the Dock or the tray.
